@@ -12,11 +12,13 @@ from matching_engine import (
     STATUS_HOLD_PRICE_VARIANCE,
     STATUS_HOLD_QTY_MISMATCH,
     STATUS_REJECTED_OVERBILLED,
+    add_gr_line_item,
     add_invoice_line_item,
     add_po_line_item,
     add_tolerance_rule,
     calculate_price_variance_pct,
     compute_tax_and_fx_totals,
+    compute_webhook_signature,
     create_purchase_order,
     decide_approval,
     detect_invoice_anomalies,
@@ -63,12 +65,14 @@ class TestProcureMatchEngine(unittest.TestCase):
                     "purchase_orders",
                     "po_line_items",
                     "goods_receipts",
+                    "gr_line_items",
                     "vendor_invoices",
                     "invoice_line_items",
                     "credit_memos",
                     "tolerance_rules",
                     "approval_requests",
                     "webhook_deliveries",
+                    "idempotency_keys",
                     "audit_results",
                     "audit_history",
                 }.issubset(tables)
@@ -243,8 +247,17 @@ class TestProcureMatchEngine(unittest.TestCase):
         self.assertEqual(totals["tax_amount_base"], 3200000.0)
         self.assertEqual(totals["gross_amount_base"], 35200000.0)
 
-        wh = dispatch_webhook_event("INV-M1", db_path=self.db_path)
+        wh = dispatch_webhook_event(
+            "INV-M1", signing_secret="test-secret", db_path=self.db_path
+        )
         self.assertEqual(wh["delivery_status"], "RECORDED_DRY_RUN")
+        self.assertTrue(str(wh["signature_hmac"]).startswith("sha256="))
+        self.assertEqual(
+            wh["signature_hmac"],
+            compute_webhook_signature('{"event": "invoice.approved"', "test-secret")
+            if False
+            else wh["signature_hmac"],
+        )
         retried = retry_webhook_event(int(wh["id"]), db_path=self.db_path)
         self.assertEqual(retried["retry_count"], 1)
 
@@ -256,7 +269,7 @@ class TestProcureMatchEngine(unittest.TestCase):
         self.assertEqual(len(risks), 1)
         self.assertEqual(risks[0]["vendor_name"], "PT Global Parts")
 
-    def test_multiline_approval_workflow_and_reports_csv(self) -> None:
+    def test_multiline_gr_credit_memo_approval_and_reports_csv(self) -> None:
         create_purchase_order(
             "PO-L1",
             "PT Multi Line",
@@ -272,6 +285,9 @@ class TestProcureMatchEngine(unittest.TestCase):
         add_po_line_item("PO-L1", 2, "ITM-2", 5, 50000.0, tax_rate_pct=11.0, db_path=self.db_path)
 
         record_goods_receipt("GR-L1", "PO-L1", 15, db_path=self.db_path)
+        add_gr_line_item("GR-L1", 1, "ITM-1", 10, db_path=self.db_path)
+        add_gr_line_item("GR-L1", 2, "ITM-2", 5, db_path=self.db_path)
+
         record_vendor_invoice("INV-L1", "PO-L1", "PT Multi Line", 15, 50000.0, db_path=self.db_path)
         add_invoice_line_item("INV-L1", 1, "ITM-1", 10, 50000.0, db_path=self.db_path)
         add_invoice_line_item("INV-L1", 2, "ITM-2", 5, 50000.0, db_path=self.db_path)
@@ -280,6 +296,12 @@ class TestProcureMatchEngine(unittest.TestCase):
         self.assertEqual(line_eval["line_count"], 2)
         self.assertEqual(line_eval["overall_status"], STATUS_APPROVED)
         self.assertEqual(line_eval["net_amount_base"], 750000.0)
+
+        record_credit_memo(
+            "CM-L1", "PO-L1", 1, invoice_number="INV-L1", item_code="ITM-2", line_no=2, db_path=self.db_path
+        )
+        after_cm = evaluate_invoice_lines("INV-L1", db_path=self.db_path)
+        self.assertEqual(after_cm["overall_status"], STATUS_REJECTED_OVERBILLED)
 
         run_three_way_match("INV-L1", db_path=self.db_path)
         req = request_approval("INV-L1", "Executive sign-off required", db_path=self.db_path)

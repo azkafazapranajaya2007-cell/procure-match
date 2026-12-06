@@ -1,4 +1,6 @@
 import csv
+import hashlib
+import hmac
 import json
 import re
 from contextlib import closing
@@ -48,6 +50,16 @@ def _round_money(value: Decimal) -> float:
 def _normalize_invoice_stem(invoice_number: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9]", "", invoice_number).upper()
     return re.sub(r"(?:REV|V|COPY|DUP|R|A|B|C|1|2|3)$", "", cleaned) or cleaned
+
+
+def compute_webhook_signature(payload_json: str, secret: str) -> str:
+    """Compute HMAC-SHA256 hex digest for a webhook payload."""
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        payload_json.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"sha256={digest}"
 
 
 def calculate_price_variance_pct(
@@ -362,24 +374,80 @@ def record_goods_receipt(
     }
 
 
+def add_gr_line_item(
+    gr_number: str,
+    line_no: int,
+    item_code: str,
+    received_qty: int,
+    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+) -> Dict[str, Any]:
+    """Add or replace a line item on an existing Goods Receipt."""
+    if line_no <= 0:
+        raise ValueError("line_no must be greater than 0.")
+    if not item_code or not item_code.strip():
+        raise ValueError("item_code is required.")
+    if received_qty < 0:
+        raise ValueError("received_qty cannot be negative.")
+
+    clean_gr = gr_number.strip()
+    clean_item = item_code.strip()
+
+    init_db(db_path)
+    with closing(get_connection(db_path)) as conn:
+        gr_row = conn.execute(
+            "SELECT gr_number, po_number FROM goods_receipts WHERE gr_number = ?",
+            (clean_gr,),
+        ).fetchone()
+        if gr_row is None:
+            raise ValueError(f"Goods receipt '{gr_number}' does not exist.")
+
+        po_num = str(gr_row["po_number"])
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO gr_line_items (
+                    gr_number, po_number, line_no, item_code, received_qty
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(gr_number, line_no) DO UPDATE SET
+                    item_code = excluded.item_code,
+                    received_qty = excluded.received_qty
+                """,
+                (clean_gr, po_num, int(line_no), clean_item, int(received_qty)),
+            )
+
+    return {
+        "gr_number": clean_gr,
+        "po_number": po_num,
+        "line_no": int(line_no),
+        "item_code": clean_item,
+        "received_qty": int(received_qty),
+    }
+
+
 def record_credit_memo(
     memo_number: str,
     po_number: str,
     returned_qty: int,
     invoice_number: Optional[str] = None,
+    item_code: Optional[str] = None,
+    line_no: Optional[int] = None,
     reason: str = "",
     created_at: Optional[str] = None,
     db_path: Union[str, Path] = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
-    """Record a credit memo / returned goods quantity against a PO (and optional invoice)."""
+    """Record a credit memo / returned goods quantity against a PO (and optional invoice/line/item)."""
     if not memo_number or not memo_number.strip():
         raise ValueError("memo_number is required.")
     if returned_qty <= 0:
         raise ValueError("returned_qty must be greater than 0.")
+    if line_no is not None and int(line_no) <= 0:
+        raise ValueError("line_no must be greater than 0.")
 
     clean_memo = memo_number.strip()
     clean_po = po_number.strip()
     clean_inv = invoice_number.strip() if invoice_number and invoice_number.strip() else None
+    clean_item = item_code.strip() if item_code and item_code.strip() else None
+    clean_line = int(line_no) if line_no is not None else None
     timestamp = created_at or _utc_now_iso()
 
     init_db(db_path)
@@ -407,16 +475,28 @@ def record_credit_memo(
             conn.execute(
                 """
                 INSERT INTO credit_memos (
-                    memo_number, po_number, invoice_number, returned_qty, reason, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    memo_number, po_number, invoice_number, item_code,
+                    line_no, returned_qty, reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (clean_memo, clean_po, clean_inv, int(returned_qty), reason.strip(), timestamp),
+                (
+                    clean_memo,
+                    clean_po,
+                    clean_inv,
+                    clean_item,
+                    clean_line,
+                    int(returned_qty),
+                    reason.strip(),
+                    timestamp,
+                ),
             )
 
     return {
         "memo_number": clean_memo,
         "po_number": clean_po,
         "invoice_number": clean_inv,
+        "item_code": clean_item,
+        "line_no": clean_line,
         "returned_qty": int(returned_qty),
         "reason": reason.strip(),
         "created_at": timestamp,
@@ -554,7 +634,7 @@ def evaluate_invoice_lines(
     price_tolerance_pct: float = 0.0,
     db_path: Union[str, Path] = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
-    """Evaluate multi-line invoice items against PO lines, tax, and base currency FX."""
+    """Evaluate multi-line invoice items against PO lines, GR lines/receipts, credit memos, tax, and FX."""
     if price_tolerance_pct < 0:
         raise ValueError("price_tolerance_pct cannot be negative.")
 
@@ -568,20 +648,55 @@ def evaluate_invoice_lines(
         if inv_row is None:
             raise ValueError(f"Invoice '{invoice_number}' not found.")
 
+        po_num = str(inv_row["po_number"])
         po_row = conn.execute(
             "SELECT * FROM purchase_orders WHERE po_number = ?",
-            (inv_row["po_number"],),
+            (po_num,),
         ).fetchone()
         if po_row is None:
-            raise ValueError(f"Linked PO '{inv_row['po_number']}' not found.")
+            raise ValueError(f"Linked PO '{po_num}' not found.")
 
-        po_lines = {
+        po_lines_by_no = {
             int(r["line_no"]): dict(r)
             for r in conn.execute(
                 "SELECT * FROM po_line_items WHERE po_number = ? ORDER BY line_no ASC",
-                (inv_row["po_number"],),
+                (po_num,),
             ).fetchall()
         }
+        po_lines_by_item = {
+            str(r["item_code"]).strip().lower(): dict(r)
+            for r in po_lines_by_no.values()
+        }
+
+        gr_lines_rows = conn.execute(
+            "SELECT * FROM gr_line_items WHERE po_number = ?",
+            (po_num,),
+        ).fetchall()
+        gr_by_line: Dict[int, int] = {}
+        gr_by_item: Dict[str, int] = {}
+        for grl in gr_lines_rows:
+            l_key = int(grl["line_no"])
+            i_key = str(grl["item_code"]).strip().lower()
+            qty_val = int(grl["received_qty"])
+            gr_by_line[l_key] = gr_by_line.get(l_key, 0) + qty_val
+            gr_by_item[i_key] = gr_by_item.get(i_key, 0) + qty_val
+
+        total_gr_header = int(
+            conn.execute(
+                "SELECT COALESCE(SUM(received_qty), 0) AS total_received FROM goods_receipts WHERE po_number = ?",
+                (po_num,),
+            ).fetchone()["total_received"]
+        )
+
+        memo_rows = conn.execute(
+            """
+            SELECT * FROM credit_memos
+            WHERE po_number = ?
+              AND (invoice_number IS NULL OR invoice_number = ?)
+            """,
+            (po_num, clean_inv),
+        ).fetchall()
+
         inv_lines = [
             dict(r)
             for r in conn.execute(
@@ -602,10 +717,17 @@ def evaluate_invoice_lines(
 
     for il in inv_lines:
         lno = int(il["line_no"])
-        po_line = po_lines.get(lno)
+        item_str = str(il["item_code"]).strip()
+        item_lower = item_str.lower()
         billed_qty = int(il["billed_qty"])
         billed_price = float(il["billed_unit_price"])
-        line_tax = float(po_line["tax_rate_pct"]) if (po_line and po_line["tax_rate_pct"] is not None) else default_tax
+
+        po_line = po_lines_by_no.get(lno) or po_lines_by_item.get(item_lower)
+        line_tax = (
+            float(po_line["tax_rate_pct"])
+            if (po_line and po_line["tax_rate_pct"] is not None)
+            else default_tax
+        )
 
         totals = compute_tax_and_fx_totals(
             billed_qty=billed_qty,
@@ -617,33 +739,61 @@ def evaluate_invoice_lines(
         total_tax_base += _to_decimal(totals["tax_amount_base"])
         total_gross_base += _to_decimal(totals["gross_amount_base"])
 
+        if gr_lines_rows:
+            raw_received = gr_by_line.get(lno, gr_by_item.get(item_lower, 0))
+        else:
+            raw_received = total_gr_header
+
+        returned_qty = 0
+        for m in memo_rows:
+            m_line = int(m["line_no"]) if m["line_no"] is not None else None
+            m_item = str(m["item_code"]).strip().lower() if m["item_code"] else None
+            if m_line is not None and m_line == lno:
+                returned_qty += int(m["returned_qty"])
+            elif m_item is not None and m_item == item_lower:
+                returned_qty += int(m["returned_qty"])
+            elif m_line is None and m_item is None and len(inv_lines) == 1:
+                returned_qty += int(m["returned_qty"])
+
+        net_received = max(0, raw_received - returned_qty)
+
         if po_line is None:
             line_status = STATUS_REJECTED_OVERBILLED
-            line_reason = f"Line {lno} not found on PO '{inv_row['po_number']}'."
+            line_reason = f"Line {lno} ({item_str}) not found on PO '{po_num}'."
             variance_pct = 0.0
+            po_qty = 0
         else:
             po_qty = int(po_line["ordered_qty"])
             po_price = float(po_line["unit_price"])
             variance_pct = calculate_price_variance_pct(po_price, billed_price)
             eff_tol = get_effective_tolerance_pct(
-                item_code=str(il["item_code"]),
+                item_code=item_str,
                 currency=currency,
                 invoice_amount=totals["gross_amount_base"],
                 default_tolerance_pct=price_tolerance_pct,
                 db_path=db_path,
             )
-            if billed_qty > po_qty:
+            if billed_qty > po_qty or billed_qty > net_received:
                 line_status = STATUS_REJECTED_OVERBILLED
-                line_reason = f"Line {lno} billed qty ({billed_qty}) > PO qty ({po_qty})."
-            elif billed_qty != po_qty:
+                line_reason = (
+                    f"Line {lno} ({item_str}) billed ({billed_qty}) > PO ({po_qty}) "
+                    f"or net GR ({net_received})."
+                )
+            elif not (po_qty == net_received == billed_qty):
                 line_status = STATUS_HOLD_QTY_MISMATCH
-                line_reason = f"Line {lno} billed qty ({billed_qty}) != PO qty ({po_qty})."
+                line_reason = (
+                    f"Line {lno} ({item_str}) qty mismatch PO ({po_qty}), "
+                    f"net GR ({net_received}), INV ({billed_qty})."
+                )
             elif abs(_to_decimal(variance_pct)) > _to_decimal(eff_tol):
                 line_status = STATUS_HOLD_PRICE_VARIANCE
-                line_reason = f"Line {lno} price variance {variance_pct:+.2f}% > +/-{eff_tol:.2f}%."
+                line_reason = (
+                    f"Line {lno} ({item_str}) price variance {variance_pct:+.2f}% "
+                    f"> +/-{eff_tol:.2f}%."
+                )
             else:
                 line_status = STATUS_APPROVED
-                line_reason = f"Line {lno} matched."
+                line_reason = f"Line {lno} ({item_str}) matched."
 
         if line_status != STATUS_APPROVED:
             discrepancies.append(line_reason)
@@ -651,7 +801,10 @@ def evaluate_invoice_lines(
         line_evaluations.append(
             {
                 "line_no": lno,
-                "item_code": il["item_code"],
+                "item_code": item_str,
+                "ordered_qty": po_qty,
+                "received_qty": net_received,
+                "returned_qty": returned_qty,
                 "billed_qty": billed_qty,
                 "billed_unit_price": billed_price,
                 "price_variance_pct": variance_pct,
@@ -674,7 +827,7 @@ def evaluate_invoice_lines(
 
     return {
         "invoice_number": clean_inv,
-        "po_number": inv_row["po_number"],
+        "po_number": po_num,
         "line_count": len(line_evaluations),
         "overall_status": overall_status,
         "net_amount_base": _round_money(total_net_base),
@@ -986,11 +1139,12 @@ def dispatch_webhook_event(
     invoice_number: str,
     event_type: str = "invoice.approved",
     webhook_url: Optional[str] = None,
+    signing_secret: Optional[str] = None,
     max_retries: int = 3,
     timeout_sec: float = 3.0,
     db_path: Union[str, Path] = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
-    """Build and log (and optionally POST) a webhook payload for an evaluated invoice."""
+    """Build and log (and optionally POST with HMAC signature) a webhook payload."""
     if max_retries < 0:
         raise ValueError("max_retries cannot be negative.")
 
@@ -1022,6 +1176,11 @@ def dispatch_webhook_event(
         "timestamp": _utc_now_iso(),
     }
     payload_json = json.dumps(payload)
+    signature_hmac = (
+        compute_webhook_signature(payload_json, signing_secret.strip())
+        if signing_secret and signing_secret.strip()
+        else None
+    )
     delivered_at = _utc_now_iso()
     clean_url = webhook_url.strip() if webhook_url and webhook_url.strip() else None
 
@@ -1030,10 +1189,13 @@ def dispatch_webhook_event(
     response_body = "Logged locally without external dispatch."
 
     if clean_url:
+        headers = {"Content-Type": "application/json"}
+        if signature_hmac:
+            headers["X-Signature"] = signature_hmac
         req = url_request.Request(
             clean_url,
             data=payload_json.encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         try:
@@ -1051,9 +1213,9 @@ def dispatch_webhook_event(
                 """
                 INSERT INTO webhook_deliveries (
                     invoice_number, po_number, event_type, target_url,
-                    payload_json, delivery_status, http_status,
+                    payload_json, signature_hmac, delivery_status, http_status,
                     response_body, retry_count, max_retries, delivered_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
                     audit_row["invoice_number"],
@@ -1061,6 +1223,7 @@ def dispatch_webhook_event(
                     event_type,
                     clean_url,
                     payload_json,
+                    signature_hmac,
                     delivery_status,
                     http_status,
                     response_body,
@@ -1076,6 +1239,7 @@ def dispatch_webhook_event(
         "po_number": audit_row["po_number"],
         "event_type": event_type,
         "target_url": clean_url,
+        "signature_hmac": signature_hmac,
         "delivery_status": delivery_status,
         "http_status": http_status,
         "response_body": response_body,
@@ -1089,6 +1253,7 @@ def dispatch_webhook_event(
 def retry_webhook_event(
     delivery_id: int,
     webhook_url: Optional[str] = None,
+    signing_secret: Optional[str] = None,
     timeout_sec: float = 3.0,
     db_path: Union[str, Path] = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
@@ -1108,14 +1273,25 @@ def retry_webhook_event(
             raise ValueError(f"Webhook delivery #{delivery_id} reached max_retries ({max_retries}).")
 
         next_retry = current_retries + 1
-        target_url = (webhook_url.strip() if webhook_url and webhook_url.strip() else row["target_url"])
+        target_url = (
+            webhook_url.strip() if webhook_url and webhook_url.strip() else row["target_url"]
+        )
+        payload_str = str(row["payload_json"])
+        sig_val = (
+            compute_webhook_signature(payload_str, signing_secret.strip())
+            if signing_secret and signing_secret.strip()
+            else row["signature_hmac"]
+        )
         delivered_at = _utc_now_iso()
 
         if target_url:
+            headers = {"Content-Type": "application/json"}
+            if sig_val:
+                headers["X-Signature"] = str(sig_val)
             req = url_request.Request(
                 target_url,
-                data=str(row["payload_json"]).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                data=payload_str.encode("utf-8"),
+                headers=headers,
                 method="POST",
             )
             try:
@@ -1136,12 +1312,13 @@ def retry_webhook_event(
             conn.execute(
                 """
                 UPDATE webhook_deliveries
-                SET target_url = ?, delivery_status = ?, http_status = ?,
-                    response_body = ?, retry_count = ?, delivered_at = ?
+                SET target_url = ?, signature_hmac = ?, delivery_status = ?,
+                    http_status = ?, response_body = ?, retry_count = ?, delivered_at = ?
                 WHERE id = ?
                 """,
                 (
                     target_url,
+                    sig_val,
                     delivery_status,
                     http_status,
                     response_body,
@@ -1164,6 +1341,7 @@ def run_three_way_match(
     replace_existing: bool = True,
     actor: str = "system",
     webhook_url: Optional[str] = None,
+    signing_secret: Optional[str] = None,
     auto_approval_risk_threshold: Optional[float] = None,
     db_path: Union[str, Path] = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
@@ -1405,6 +1583,7 @@ def run_three_way_match(
             invoice_number=clean_inv,
             event_type="invoice.approved",
             webhook_url=webhook_url,
+            signing_secret=signing_secret,
             db_path=db_path,
         )
 
@@ -1527,6 +1706,7 @@ def match_all_invoices(
     replace_existing: bool = True,
     actor: str = "system",
     webhook_url: Optional[str] = None,
+    signing_secret: Optional[str] = None,
     auto_approval_risk_threshold: Optional[float] = None,
     db_path: Union[str, Path] = DEFAULT_DB_PATH,
 ) -> List[Dict[str, Any]]:
@@ -1549,6 +1729,7 @@ def match_all_invoices(
                 replace_existing=replace_existing,
                 actor=actor,
                 webhook_url=webhook_url,
+                signing_secret=signing_secret,
                 auto_approval_risk_threshold=auto_approval_risk_threshold,
                 db_path=db_path,
             )

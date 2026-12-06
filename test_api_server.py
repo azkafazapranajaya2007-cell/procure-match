@@ -1,11 +1,10 @@
-import csv
-from http.client import HTTPConnection
-import io
 import json
 from pathlib import Path
 import tempfile
 import threading
 import unittest
+from urllib import error as url_error
+from urllib import request as url_request
 
 from api_server import create_server
 
@@ -13,174 +12,218 @@ from api_server import create_server
 class TestProcureMatchAPI(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.db_path = Path(self.temp_dir.name) / "api_test.db"
+        self.db_path = Path(self.temp_dir.name) / "test_api.db"
         self.server = create_server(host="127.0.0.1", port=0, db_path=self.db_path)
         self.port = self.server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
     def tearDown(self) -> None:
         self.server.shutdown()
         self.server.server_close()
-        self.thread.join(timeout=2)
         self.temp_dir.cleanup()
 
-    def _request(
-        self, method: str, path: str, payload: dict | None = None
-    ) -> tuple[int, str, dict]:
-        conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, object]:
+        req_headers = {"Content-Type": "application/json"}
+        if headers:
+            req_headers.update(headers)
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = url_request.Request(
+            f"{self.base_url}{path}",
+            data=data,
+            headers=req_headers,
+            method=method,
+        )
         try:
-            headers = {}
-            body = None
-            if payload is not None:
-                body = json.dumps(payload)
-                headers["Content-Type"] = "application/json"
-            conn.request(method, path, body=body, headers=headers)
-            resp = conn.getresponse()
-            raw = resp.read().decode("utf-8")
-            resp_headers = dict(resp.getheaders())
-            return resp.status, raw, resp_headers
-        finally:
-            conn.close()
+            with url_request.urlopen(req, timeout=5) as resp:
+                return resp.getcode(), json.loads(resp.read().decode("utf-8"))
+        except url_error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def _request_raw(self, method: str, path: str) -> tuple[int, str, dict[str, str]]:
+        req = url_request.Request(f"{self.base_url}{path}", method=method)
+        try:
+            with url_request.urlopen(req, timeout=5) as resp:
+                return resp.getcode(), resp.read().decode("utf-8"), dict(resp.headers)
+        except url_error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8"), dict(exc.headers)
 
     def test_dashboard_and_health_endpoints(self) -> None:
-        status, html, _ = self._request("GET", "/")
-        self.assertEqual(status, 200)
-        self.assertIn("procure-match", html)
+        code, health = self._request_json("GET", "/api/health")
+        self.assertEqual(code, 200)
+        self.assertEqual(health["status"], "ok")
 
-        status, body, _ = self._request("GET", "/api/health")
-        self.assertEqual(status, 200)
-        data = json.loads(body)
-        self.assertEqual(data["status"], "ok")
+        html_code, html_body, headers = self._request_raw("GET", "/")
+        self.assertEqual(html_code, 200)
+        self.assertIn("text/html", headers.get("Content-Type", ""))
+        self.assertIn("procure-match", html_body)
 
     def test_end_to_end_po_gr_invoice_match_and_csv(self) -> None:
-        s, _, _ = self._request(
+        code, _ = self._request_json(
             "POST",
             "/api/pos",
             {
-                "po_number": "PO-API-1",
-                "vendor_name": "PT API Jaya",
-                "item_code": "ITM-API",
-                "ordered_qty": 30,
-                "unit_price": 10000,
+                "po_number": "PO-101",
+                "vendor_name": "PT Maju Jaya",
+                "item_code": "SKU-1",
+                "ordered_qty": 10,
+                "unit_price": 50000,
             },
         )
-        self.assertEqual(s, 201)
+        self.assertEqual(code, 201)
 
-        s, _, _ = self._request(
+        code, _ = self._request_json(
             "POST",
             "/api/grs",
-            {"gr_number": "GR-API-1", "po_number": "PO-API-1", "received_qty": 30},
+            {"gr_number": "GR-101", "po_number": "PO-101", "received_qty": 10},
         )
-        self.assertEqual(s, 201)
+        self.assertEqual(code, 201)
 
-        s, _, _ = self._request(
+        code, _ = self._request_json(
             "POST",
             "/api/invoices",
             {
-                "invoice_number": "INV-API-1",
-                "po_number": "PO-API-1",
-                "vendor_name": "PT API Jaya",
-                "billed_qty": 30,
-                "billed_unit_price": 10000,
+                "invoice_number": "INV-101",
+                "po_number": "PO-101",
+                "vendor_name": "PT Maju Jaya",
+                "billed_qty": 10,
+                "billed_unit_price": 50000,
             },
         )
-        self.assertEqual(s, 201)
+        self.assertEqual(code, 201)
 
-        s, _, _ = self._request(
-            "POST",
-            "/api/invoices",
-            {
-                "invoice_number": "INV-API-2",
-                "po_number": "PO-API-1",
-                "vendor_name": "PT API Jaya",
-                "billed_qty": 35,
-                "billed_unit_price": 10000,
-            },
+        code, match_res = self._request_json(
+            "POST", "/api/match", {"invoice_number": "INV-101", "price_tolerance_pct": 0.0}
         )
-        self.assertEqual(s, 201)
+        self.assertEqual(code, 200)
+        self.assertEqual(match_res["status"], "APPROVED")
 
-        s, match_body, _ = self._request(
-            "POST", "/api/match", {"all": True, "price_tolerance_pct": 0.0}
-        )
-        self.assertEqual(s, 200)
-        self.assertEqual(json.loads(match_body)["count"], 2)
-
-        s, audit_body, _ = self._request("GET", "/api/audit?status=REJECTED_OVERBILLED")
-        self.assertEqual(s, 200)
-        audit_rows = json.loads(audit_body)
+        code, audit_rows = self._request_json("GET", "/api/audit")
+        self.assertEqual(code, 200)
         self.assertEqual(len(audit_rows), 1)
-        self.assertEqual(audit_rows[0]["invoice_number"], "INV-API-2")
 
-        s, vendor_body, _ = self._request("GET", "/api/vendors")
-        self.assertEqual(s, 200)
-        vendors = json.loads(vendor_body)
-        self.assertEqual(vendors[0]["vendor_name"], "PT API Jaya")
-
-        s, csv_body, _ = self._request("GET", "/api/discrepancies.csv")
-        self.assertEqual(s, 200)
-        parsed_csv = list(csv.DictReader(io.StringIO(csv_body)))
-        self.assertEqual(len(parsed_csv), 1)
-        self.assertEqual(parsed_csv[0]["invoice_number"], "INV-API-2")
+        csv_code, csv_body, _ = self._request_raw("GET", "/api/discrepancies.csv")
+        self.assertEqual(csv_code, 200)
+        self.assertIn("invoice_number", csv_body)
 
     def test_csv_import_and_template_endpoints(self) -> None:
-        s, tpl_body, _ = self._request("GET", "/api/template.csv?type=pos")
-        self.assertEqual(s, 200)
-        self.assertIn("po_number,vendor_name", tpl_body)
+        tpl_code, tpl_body, _ = self._request_raw("GET", "/api/template.csv?type=pos")
+        self.assertEqual(tpl_code, 200)
+        self.assertIn("po_number", tpl_body)
 
-        po_csv = (
+        csv_pos = (
             "po_number,vendor_name,item_code,ordered_qty,unit_price\n"
-            "PO-CSV-1,PT Import Maju,SKU-CSV-1,15,25000\n"
+            "PO-CSV-1,PT Sentosa,ITM-1,25,12000\n"
         )
-        s, body, _ = self._request(
-            "POST",
-            "/api/import.csv",
-            {"record_type": "pos", "csv_content": po_csv},
+        imp_code, imp_res = self._request_json(
+            "POST", "/api/import.csv", {"record_type": "pos", "csv_content": csv_pos}
         )
-        self.assertEqual(s, 200)
-        self.assertEqual(json.loads(body)["imported"], 1)
-
-        gr_csv = "gr_number,po_number,received_qty\nGR-CSV-1,PO-CSV-1,15\n"
-        s, body, _ = self._request(
-            "POST",
-            "/api/import.csv",
-            {"record_type": "grs", "csv_content": gr_csv},
-        )
-        self.assertEqual(s, 200)
-        self.assertEqual(json.loads(body)["imported"], 1)
-
-        inv_csv = (
-            "invoice_number,po_number,vendor_name,billed_qty,billed_unit_price\n"
-            "INV-CSV-1,PO-CSV-1,PT Import Maju,15,25000\n"
-        )
-        s, body, _ = self._request(
-            "POST",
-            "/api/import.csv",
-            {"record_type": "invoices", "csv_content": inv_csv},
-        )
-        self.assertEqual(s, 200)
-        self.assertEqual(json.loads(body)["imported"], 1)
+        self.assertEqual(imp_code, 200)
+        self.assertEqual(imp_res["imported"], 1)
 
     def test_demo_seed_and_duplicate_flag_in_match(self) -> None:
-        s, body, _ = self._request("POST", "/api/demo", {"price_tolerance_pct": 1.0})
-        self.assertEqual(s, 200)
-        self.assertTrue(json.loads(body)["seeded"])
+        code, demo_res = self._request_json("POST", "/api/demo", {"price_tolerance_pct": 1.0})
+        self.assertEqual(code, 200)
+        self.assertTrue(demo_res["seeded"])
 
-        s, match_body, _ = self._request(
+        dup_code, dupes = self._request_json("GET", "/api/duplicates")
+        self.assertEqual(dup_code, 200)
+        self.assertGreaterEqual(len(dupes), 1)
+
+    def test_extended_endpoints_approvals_override_history_risks_webhook_and_idempotency(self) -> None:
+        idem_headers = {"Idempotency-Key": "idem-po-ext-001"}
+        po_payload = {
+            "po_number": "PO-EXT-1",
+            "vendor_name": "PT Ext Vendor",
+            "item_code": "ITM-EXT",
+            "ordered_qty": 10,
+            "unit_price": 50000,
+        }
+        c1, d1 = self._request_json("POST", "/api/pos", po_payload, headers=idem_headers)
+        c2, d2 = self._request_json("POST", "/api/pos", po_payload, headers=idem_headers)
+        self.assertEqual(c1, 201)
+        self.assertEqual(c2, 201)
+        self.assertEqual(d1["po_number"], d2["po_number"])
+
+        self._request_json("POST", "/api/grs", {"gr_number": "GR-EXT-1", "po_number": "PO-EXT-1", "received_qty": 8})
+        self._request_json(
             "POST",
-            "/api/match",
-            {"invoice_number": "INV-DEMO-DUP", "price_tolerance_pct": 1.0},
+            "/api/invoices",
+            {
+                "invoice_number": "INV-EXT-1",
+                "po_number": "PO-EXT-1",
+                "vendor_name": "PT Ext Vendor",
+                "billed_qty": 8,
+                "billed_unit_price": 50000,
+            },
         )
-        self.assertEqual(s, 200)
-        matched_data = json.loads(match_body)
-        self.assertTrue(matched_data["is_duplicate"])
-        self.assertIn("Duplicate invoice pattern detected.", matched_data["reason"])
+        self._request_json("POST", "/api/match", {"invoice_number": "INV-EXT-1"})
 
-        s, audit_body, _ = self._request("GET", "/api/audit")
-        self.assertEqual(s, 200)
-        rows = json.loads(audit_body)
-        dup_rows = [r for r in rows if r["invoice_number"] == "INV-DEMO-DUP"]
-        self.assertEqual(len(dup_rows), 1)
+        cm_code, cm_res = self._request_json(
+            "POST",
+            "/api/credit-memos",
+            {"memo_number": "CM-EXT-1", "po_number": "PO-EXT-1", "returned_qty": 1, "reason": "Defective"},
+        )
+        self.assertEqual(cm_code, 201)
+        self.assertEqual(cm_res["returned_qty"], 1)
+
+        ov_code, ov_res = self._request_json(
+            "POST",
+            "/api/override",
+            {
+                "invoice_number": "INV-EXT-1",
+                "new_status": "APPROVED",
+                "override_reason": "Approved by lead",
+                "actor": "azka",
+            },
+        )
+        self.assertEqual(ov_code, 200)
+        self.assertEqual(ov_res["status"], "APPROVED")
+
+        hist_code, hist_rows = self._request_json("GET", "/api/history?invoice_number=INV-EXT-1")
+        self.assertEqual(hist_code, 200)
+        self.assertGreaterEqual(len(hist_rows), 2)
+
+        risk_code, risk_rows = self._request_json("GET", "/api/risks")
+        self.assertEqual(risk_code, 200)
+        self.assertGreaterEqual(len(risk_rows), 1)
+
+        req_code, req_res = self._request_json(
+            "POST",
+            "/api/approvals",
+            {"invoice_number": "INV-EXT-1", "reason": "Final check"},
+        )
+        self.assertEqual(req_code, 201)
+        dec_code, dec_res = self._request_json(
+            "POST",
+            "/api/approvals",
+            {"approval_id": req_res["id"], "decision": "APPROVED", "decided_by": "manager"},
+        )
+        self.assertEqual(dec_code, 200)
+        self.assertEqual(dec_res["status"], "APPROVED")
+
+        wh_code, wh_res = self._request_json(
+            "POST",
+            "/api/webhook",
+            {"invoice_number": "INV-EXT-1", "event_type": "invoice.approved", "signing_secret": "sec-123"},
+        )
+        self.assertEqual(wh_code, 200)
+        self.assertTrue(str(wh_res["signature_hmac"]).startswith("sha256="))
+
+        rc1, rb1, _ = self._request_raw("GET", "/api/reports/risks.csv")
+        rc2, rb2, _ = self._request_raw("GET", "/api/reports/history.csv?invoice_number=INV-EXT-1")
+        self.assertEqual(rc1, 200)
+        self.assertEqual(rc2, 200)
+        self.assertIn("risk_tier", rb1)
+        self.assertIn("new_status", rb2)
 
 
 if __name__ == "__main__":

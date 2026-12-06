@@ -1,5 +1,6 @@
 import argparse
-import csv
+from contextlib import closing
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -7,9 +8,10 @@ import tempfile
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
-from db import DEFAULT_DB_PATH, init_db
+from db import DEFAULT_DB_PATH, get_connection, init_db
 from matching_engine import (
     VALID_STATUSES,
+    add_gr_line_item,
     add_invoice_line_item,
     add_po_line_item,
     create_purchase_order,
@@ -55,6 +57,48 @@ CSV_TEMPLATES: Dict[str, str] = {
         "INV-902,PO-902,CV Karya Mandiri,80,40000\n"
     ),
 }
+
+
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+def _get_idempotent_response(
+    db_path: Path, key: str, method: str, path: str
+) -> Optional[tuple[int, Any]]:
+    init_db(db_path)
+    with closing(get_connection(db_path)) as conn:
+        row = conn.execute(
+            """
+            SELECT method, path, status_code, response_json
+            FROM idempotency_keys
+            WHERE idempotency_key = ?
+            """,
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        if str(row["method"]) != method or str(row["path"]) != path:
+            raise ValueError("Idempotency-Key reused with a different endpoint or method.")
+        return int(row["status_code"]), json.loads(str(row["response_json"]))
+
+
+def _save_idempotent_response(
+    db_path: Path, key: str, method: str, path: str, status_code: int, payload: Any
+) -> None:
+    init_db(db_path)
+    created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    encoded = json.dumps(payload, ensure_ascii=False)
+    with closing(get_connection(db_path)) as conn:
+        with conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO idempotency_keys (
+                    idempotency_key, method, path, status_code, response_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (key, method, path, int(status_code), encoded, created_at),
+            )
 
 
 def seed_demo_data(db_path: Path, price_tolerance_pct: float = 1.0) -> Dict[str, Any]:
@@ -123,11 +167,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       --control-h: 36px;
     }
 
-    * {
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
-    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
 
     body {
       font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -146,86 +186,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       gap: 14px;
     }
 
-    .topbar {
+    .topbar, .panel, .form-card, .kpi-card {
       background: var(--bg-card);
       border: 1px solid var(--line);
       border-radius: 10px;
-      padding: 16px 20px;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
     }
 
-    .topbar-top {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-    }
+    .topbar { padding: 16px 20px; display: flex; flex-direction: column; gap: 14px; }
+    .topbar-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+    .brand-row { display: flex; align-items: center; gap: 10px; }
+    .brand-mark { width: 10px; height: 10px; border-radius: 2px; background: var(--pointer); box-shadow: 0 0 12px var(--pointer); }
+    .topbar h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.015em; }
+    .chain-pill { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: var(--pointer); background: var(--pointer-glow); border: 1px solid rgba(229, 169, 60, 0.35); padding: 2px 8px; border-radius: 999px; }
+    .host-tag { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: var(--muted); background: var(--bg-main); border: 1px solid var(--line); padding: 3px 9px; border-radius: 6px; }
+    .topbar-sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
 
-    .brand-row {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
-
-    .brand-mark {
-      width: 10px;
-      height: 10px;
-      border-radius: 2px;
-      background: var(--pointer);
-      box-shadow: 0 0 12px var(--pointer);
-    }
-
-    .topbar h1 {
-      font-size: 18px;
-      font-weight: 700;
-      letter-spacing: -0.015em;
-    }
-
-    .chain-pill {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 11px;
-      color: var(--pointer);
-      background: var(--pointer-glow);
-      border: 1px solid rgba(229, 169, 60, 0.35);
-      padding: 2px 8px;
-      border-radius: 999px;
-    }
-
-    .host-tag {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 11.5px;
-      color: var(--muted);
-      background: var(--bg-main);
-      border: 1px solid var(--line);
-      padding: 3px 9px;
-      border-radius: 6px;
-    }
-
-    .topbar-sub {
-      color: var(--muted);
-      font-size: 12.5px;
-      margin-top: 2px;
-    }
-
-    .cmd-bar {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 10px;
-      padding-top: 12px;
-      border-top: 1px solid var(--line);
-    }
-
-    .cmd-group {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-    }
+    .cmd-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding-top: 12px; border-top: 1px solid var(--line); }
+    .cmd-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
     .tol-group {
       height: var(--control-h);
@@ -253,26 +230,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       color: var(--text);
     }
 
-    input, select, button {
-      font-family: inherit;
-      font-size: 13px;
-      border-radius: 7px;
-    }
-
-    input, select {
-      height: var(--control-h);
-      background: var(--bg-main);
-      color: var(--text);
-      border: 1px solid var(--line);
-      padding: 0 11px;
-      transition: border-color 0.15s ease, box-shadow 0.15s ease;
-    }
-
-    input:focus, select:focus {
-      outline: none;
-      border-color: var(--pointer);
-      box-shadow: 0 0 0 2px var(--pointer-glow);
-    }
+    input, select, button { font-family: inherit; font-size: 13px; border-radius: 7px; }
+    input, select { height: var(--control-h); background: var(--bg-main); color: var(--text); border: 1px solid var(--line); padding: 0 11px; }
+    input:focus, select:focus { outline: none; border-color: var(--pointer); box-shadow: 0 0 0 2px var(--pointer-glow); }
 
     button {
       height: var(--control-h);
@@ -287,38 +247,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       justify-content: center;
       gap: 6px;
       white-space: nowrap;
-      transition: border-color 0.15s ease, background-color 0.15s ease, transform 0.08s ease;
     }
 
-    button:hover {
-      border-color: var(--pointer);
-    }
-
-    button:active {
-      transform: translateY(1px);
-    }
-
-    button.primary {
-      background: var(--pointer);
-      color: var(--pointer-ink);
-      border-color: var(--pointer);
-      font-weight: 700;
-    }
-
-    button.primary:hover {
-      filter: brightness(1.05);
-    }
-
-    button.mini-btn {
-      height: 26px;
-      padding: 0 8px;
-      font-size: 11.5px;
-      border-radius: 5px;
-    }
-
-    a {
-      text-decoration: none;
-    }
+    button:hover { border-color: var(--pointer); }
+    button.primary { background: var(--pointer); color: var(--pointer-ink); border-color: var(--pointer); font-weight: 700; }
+    button.mini-btn { height: 26px; padding: 0 8px; font-size: 11.5px; border-radius: 5px; }
+    a { text-decoration: none; }
 
     .banner {
       display: none;
@@ -328,207 +262,47 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border-radius: 8px;
       padding: 10px 14px;
       font-size: 13px;
-      color: var(--text);
     }
 
-    .banner.error {
-      border-left-color: var(--err-accent);
-      background: var(--err-glow);
-    }
+    .banner.error { border-left-color: var(--err-accent); background: var(--err-glow); }
 
-    .kpi-grid {
-      display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
-      gap: 12px;
-    }
+    .kpi-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 960px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .kpi-card { padding: 14px 16px; display: flex; flex-direction: column; justify-content: space-between; min-height: 84px; }
+    .kpi-top { display: flex; justify-content: space-between; align-items: center; color: var(--muted); font-size: 12px; }
+    .kpi-num { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 22px; font-weight: 700; margin-top: 6px; }
+    .kpi-num.accent { color: var(--pointer); }
 
-    @media (max-width: 960px) {
-      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    }
+    .entry-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
+    @media (max-width: 960px) { .entry-row { grid-template-columns: 1fr; } }
 
-    .kpi-card {
-      background: var(--bg-card);
-      border: 1px solid var(--line);
-      border-radius: 10px;
-      padding: 14px 16px;
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      min-height: 84px;
-    }
+    .form-card { padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+    .form-header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+    .form-header h2 { font-size: 14px; font-weight: 650; }
+    .step-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: var(--pointer); }
+    .fields { display: flex; flex-direction: column; gap: 8px; }
+    .form-card button[type="submit"] { margin-top: auto; width: 100%; }
 
-    .kpi-top {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      color: var(--muted);
-      font-size: 12px;
-    }
+    .panel { padding: 16px; }
+    .panel-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
+    .panel-head h2 { font-size: 14.5px; font-weight: 650; }
+    .filter-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 
-    .kpi-num {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 22px;
-      font-weight: 700;
-      margin-top: 6px;
-      color: var(--text);
-    }
-
-    .kpi-num.accent {
-      color: var(--pointer);
-    }
-
-    .entry-row {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 12px;
-      align-items: stretch;
-    }
-
-    @media (max-width: 960px) {
-      .entry-row { grid-template-columns: 1fr; }
-    }
-
-    .form-card {
-      background: var(--bg-card);
-      border: 1px solid var(--line);
-      border-radius: 10px;
-      padding: 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-
-    .form-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding-bottom: 8px;
-      border-bottom: 1px solid var(--line);
-    }
-
-    .form-header h2 {
-      font-size: 14px;
-      font-weight: 650;
-    }
-
-    .step-code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 11px;
-      color: var(--pointer);
-    }
-
-    .fields {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-
-    .form-card button[type="submit"] {
-      margin-top: auto;
-      width: 100%;
-    }
-
-    .panel {
-      background: var(--bg-card);
-      border: 1px solid var(--line);
-      border-radius: 10px;
-      padding: 16px;
-    }
-
-    .panel-head {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 10px;
-      margin-bottom: 12px;
-    }
-
-    .panel-head h2 {
-      font-size: 14.5px;
-      font-weight: 650;
-    }
-
-    .filter-group {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      align-items: center;
-    }
-
-    .table-wrap {
-      overflow-x: auto;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      background: var(--bg-main);
-    }
-
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 13px;
-    }
-
-    th, td {
-      padding: 9px 11px;
-      border-bottom: 1px solid var(--line);
-      text-align: left;
-      white-space: nowrap;
-    }
-
-    th {
-      color: var(--muted);
-      font-size: 11.5px;
-      font-weight: 600;
-      background: var(--bg-card);
-    }
-
-    tbody tr:last-child td {
-      border-bottom: none;
-    }
-
-    tbody tr:hover td {
-      background: rgba(255, 255, 255, 0.02);
-    }
-
-    .mono {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 12.5px;
-    }
-
-    .status-chip {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 11px;
-      font-weight: 600;
-      padding: 2px 7px;
-      border-radius: 5px;
-      border: 1px solid var(--line);
-      background: var(--bg-card);
-      color: var(--text);
-    }
-
-    .status-chip.APPROVED {
-      color: var(--pointer);
-      border-color: rgba(229, 169, 60, 0.5);
-      background: var(--pointer-glow);
-    }
-
-    .empty-cell {
-      text-align: center !important;
-      color: var(--muted);
-      padding: 20px 12px !important;
-      white-space: normal !important;
-    }
-
-    .bottom-grid {
-      display: grid;
-      grid-template-columns: 1fr 1.35fr;
-      gap: 12px;
-    }
-
-    @media (max-width: 960px) {
-      .bottom-grid { grid-template-columns: 1fr; }
-    }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-main); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 9px 11px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+    th { color: var(--muted); font-size: 11.5px; font-weight: 600; background: var(--bg-card); }
+    tbody tr:last-child td { border-bottom: none; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+    .status-chip { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 5px; border: 1px solid var(--line); background: var(--bg-card); }
+    .status-chip.APPROVED { color: var(--pointer); border-color: rgba(229, 169, 60, 0.5); background: var(--pointer-glow); }
+    .empty-cell { text-align: center !important; color: var(--muted); padding: 20px 12px !important; white-space: normal !important; }
+    .bottom-grid { display: grid; grid-template-columns: 1fr 1.35fr; gap: 12px; }
+    @media (max-width: 960px) { .bottom-grid { grid-template-columns: 1fr; } }
+    .ops-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 960px) { .ops-grid { grid-template-columns: 1fr; } }
+    .inline-form { display: flex; flex-wrap: wrap; gap: 8px; }
+    .inline-form input, .inline-form select { flex: 1 1 140px; }
   </style>
 </head>
 <body>
@@ -564,15 +338,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <button type="button" onclick="triggerCsvImport()">Import CSV</button>
           <input id="csvFileInput" type="file" accept=".csv,text/csv" style="display:none;" onchange="handleCsvFile(event)" />
           <button type="button" onclick="downloadTemplateCsv()">Template CSV</button>
-          <a href="/api/discrepancies.csv" download="discrepancies.csv">
-            <button type="button">Export CSV</button>
-          </a>
-          <a href="/api/reports/risks.csv" download="vendor_risks.csv">
-            <button type="button">Risk CSV</button>
-          </a>
-          <a href="/api/reports/history.csv" download="audit_history.csv">
-            <button type="button">History CSV</button>
-          </a>
+          <a href="/api/discrepancies.csv" download="discrepancies.csv"><button type="button">Export CSV</button></a>
+          <a href="/api/reports/risks.csv" download="vendor_risks.csv"><button type="button">Risk CSV</button></a>
+          <a href="/api/reports/history.csv" download="audit_history.csv"><button type="button">History CSV</button></a>
           <button type="button" onclick="loadDemoData()">Load Demo</button>
           <button type="button" onclick="refreshAll()">Refresh</button>
         </div>
@@ -685,6 +453,45 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
     </section>
 
+    <section class="ops-grid">
+      <div class="panel">
+        <div class="panel-head"><h2>Credit Memo &amp; Override</h2></div>
+        <form class="inline-form" onsubmit="submitCreditMemo(event)" style="margin-bottom:10px;">
+          <input name="memo_number" placeholder="Memo # (CM-1)" required />
+          <input name="po_number" placeholder="PO #" required />
+          <input name="returned_qty" type="number" min="1" placeholder="Return Qty" required />
+          <input name="reason" placeholder="Reason" />
+          <button type="submit">Add Credit Memo</button>
+        </form>
+        <form class="inline-form" onsubmit="submitOverride(event)">
+          <input name="invoice_number" placeholder="Invoice #" required />
+          <select name="new_status">
+            <option value="APPROVED">APPROVED</option>
+            <option value="HOLD_QTY_MISMATCH">HOLD_QTY_MISMATCH</option>
+            <option value="HOLD_PRICE_VARIANCE">HOLD_PRICE_VARIANCE</option>
+            <option value="REJECTED_OVERBILLED">REJECTED_OVERBILLED</option>
+          </select>
+          <input name="override_reason" placeholder="Override justification" required />
+          <button type="submit">Apply Override</button>
+        </form>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>Approval Workflow &amp; Webhook</h2></div>
+        <form class="inline-form" onsubmit="submitApprovalRequest(event)" style="margin-bottom:10px;">
+          <input name="invoice_number" placeholder="Invoice #" required />
+          <input name="reason" placeholder="Approval reason" required />
+          <button type="submit">Request Approval</button>
+        </form>
+        <form class="inline-form" onsubmit="submitWebhook(event)">
+          <input name="invoice_number" placeholder="Invoice #" required />
+          <input name="event_type" placeholder="Event [invoice.approved]" />
+          <input name="webhook_url" placeholder="Target URL (optional)" />
+          <button type="submit">Dispatch Webhook</button>
+        </form>
+      </div>
+    </section>
+
     <section class="bottom-grid">
       <div class="panel">
         <div class="panel-head"><h2>Vendor Summary &amp; Risk</h2></div>
@@ -707,8 +514,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="panel">
-        <div class="panel-head"><h2>Duplicate Invoices</h2></div>
-        <div class="table-wrap">
+        <div class="panel-head"><h2>Duplicate Invoices &amp; Audit Trail</h2></div>
+        <div class="table-wrap" style="margin-bottom:10px;">
           <table>
             <thead>
               <tr>
@@ -721,6 +528,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               </tr>
             </thead>
             <tbody id="dupeBody"></tbody>
+          </table>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Invoice</th>
+                <th>Transition</th>
+                <th>Actor</th>
+                <th>Reason</th>
+              </tr>
+            </thead>
+            <tbody id="historyBody"></tbody>
           </table>
         </div>
       </div>
@@ -844,6 +664,55 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       } catch (err) { showBanner("Error: " + err.message, true); }
     }
 
+    async function submitCreditMemo(e) {
+      e.preventDefault();
+      try {
+        const d = formToObj(e.target);
+        d.returned_qty = Number(d.returned_qty);
+        await api("/api/credit-memos", { method: "POST", body: JSON.stringify(d) });
+        e.target.reset();
+        showBanner("Credit memo saved: " + d.memo_number);
+        await refreshAll();
+      } catch (err) { showBanner("Error: " + err.message, true); }
+    }
+
+    async function submitOverride(e) {
+      e.preventDefault();
+      try {
+        const d = formToObj(e.target);
+        await api("/api/override", { method: "POST", body: JSON.stringify(d) });
+        e.target.reset();
+        showBanner("Override applied on " + d.invoice_number + " -> " + d.new_status);
+        await refreshAll();
+      } catch (err) { showBanner("Error: " + err.message, true); }
+    }
+
+    async function submitApprovalRequest(e) {
+      e.preventDefault();
+      try {
+        const d = formToObj(e.target);
+        const req = await api("/api/approvals", { method: "POST", body: JSON.stringify(d) });
+        e.target.reset();
+        showBanner("Approval requested #" + req.id + " for " + d.invoice_number);
+        await refreshAll();
+      } catch (err) { showBanner("Error: " + err.message, true); }
+    }
+
+    async function submitWebhook(e) {
+      e.preventDefault();
+      try {
+        const d = formToObj(e.target);
+        const payload = {
+          invoice_number: d.invoice_number,
+          event_type: d.event_type || "invoice.approved",
+          webhook_url: d.webhook_url || null
+        };
+        const wh = await api("/api/webhook", { method: "POST", body: JSON.stringify(payload) });
+        e.target.reset();
+        showBanner("Webhook #" + wh.id + " -> " + wh.delivery_status);
+      } catch (err) { showBanner("Error: " + err.message, true); }
+    }
+
     async function rematchSingle(invoiceNumber) {
       try {
         const tol = Number(document.getElementById("tolInput").value || 0);
@@ -944,8 +813,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
-    async function loadDupes() {
-      const dupes = await api("/api/duplicates");
+    async function loadDupesAndHistory() {
+      const [dupes, history] = await Promise.all([api("/api/duplicates"), api("/api/history")]);
       document.getElementById("kpiDupes").textContent = dupes.length;
       const tbody = document.getElementById("dupeBody");
       if (!dupes.length) {
@@ -962,10 +831,24 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </tr>
         `).join("");
       }
+
+      const hBody = document.getElementById("historyBody");
+      if (!history.length) {
+        hBody.innerHTML = `<tr><td colspan="4" class="empty-cell">No audit history entries yet.</td></tr>`;
+      } else {
+        hBody.innerHTML = history.slice(0, 8).map(h => `
+          <tr>
+            <td class="mono">${h.invoice_number}</td>
+            <td class="mono">${h.previous_status || "NEW"} &rarr; ${h.new_status}</td>
+            <td class="mono">${h.actor}</td>
+            <td>${h.reason}</td>
+          </tr>
+        `).join("");
+      }
     }
 
     async function refreshAll() {
-      await Promise.all([loadAudit(), loadVendors(), loadDupes()]);
+      await Promise.all([loadAudit(), loadVendors(), loadDupesAndHistory()]);
     }
 
     refreshAll();
@@ -1134,9 +1017,24 @@ def create_handler(db_path: Path):
 
             try:
                 data = self._read_json_body()
+                idem_key = (
+                    self.headers.get("Idempotency-Key")
+                    or str(data.get("idempotency_key") or "")
+                ).strip()
+
+                if idem_key:
+                    cached = _get_idempotent_response(
+                        self.server_db_path, idem_key, "POST", path
+                    )
+                    if cached is not None:
+                        self._send_json(cached[1], cached[0])
+                        return
+
+                payload_out: Any
+                status_out: int
 
                 if path == "/api/pos":
-                    created = create_purchase_order(
+                    payload_out = create_purchase_order(
                         po_number=str(data["po_number"]),
                         vendor_name=str(data["vendor_name"]),
                         item_code=str(data["item_code"]),
@@ -1147,11 +1045,10 @@ def create_handler(db_path: Path):
                         fx_rate_to_base=float(data.get("fx_rate_to_base", 1.0)),
                         db_path=self.server_db_path,
                     )
-                    self._send_json(created, 201)
-                    return
+                    status_out = 201
 
-                if path == "/api/po-lines":
-                    line = add_po_line_item(
+                elif path == "/api/po-lines":
+                    payload_out = add_po_line_item(
                         po_number=str(data["po_number"]),
                         line_no=int(data["line_no"]),
                         item_code=str(data["item_code"]),
@@ -1164,34 +1061,47 @@ def create_handler(db_path: Path):
                         ),
                         db_path=self.server_db_path,
                     )
-                    self._send_json(line, 201)
-                    return
+                    status_out = 201
 
-                if path == "/api/grs":
-                    recorded = record_goods_receipt(
+                elif path == "/api/grs":
+                    payload_out = record_goods_receipt(
                         gr_number=str(data["gr_number"]),
                         po_number=str(data["po_number"]),
                         received_qty=int(data["received_qty"]),
                         received_at=data.get("received_at"),
                         db_path=self.server_db_path,
                     )
-                    self._send_json(recorded, 201)
-                    return
+                    status_out = 201
 
-                if path == "/api/credit-memos":
-                    memo = record_credit_memo(
+                elif path == "/api/gr-lines":
+                    payload_out = add_gr_line_item(
+                        gr_number=str(data["gr_number"]),
+                        line_no=int(data["line_no"]),
+                        item_code=str(data["item_code"]),
+                        received_qty=int(data["received_qty"]),
+                        db_path=self.server_db_path,
+                    )
+                    status_out = 201
+
+                elif path == "/api/credit-memos":
+                    payload_out = record_credit_memo(
                         memo_number=str(data["memo_number"]),
                         po_number=str(data["po_number"]),
                         returned_qty=int(data["returned_qty"]),
                         invoice_number=data.get("invoice_number"),
+                        item_code=data.get("item_code"),
+                        line_no=(
+                            int(data["line_no"])
+                            if data.get("line_no") is not None
+                            else None
+                        ),
                         reason=str(data.get("reason", "")),
                         db_path=self.server_db_path,
                     )
-                    self._send_json(memo, 201)
-                    return
+                    status_out = 201
 
-                if path == "/api/invoices":
-                    saved = record_vendor_invoice(
+                elif path == "/api/invoices":
+                    payload_out = record_vendor_invoice(
                         invoice_number=str(data["invoice_number"]),
                         po_number=str(data["po_number"]),
                         vendor_name=str(data["vendor_name"]),
@@ -1200,11 +1110,10 @@ def create_handler(db_path: Path):
                         invoice_date=data.get("invoice_date"),
                         db_path=self.server_db_path,
                     )
-                    self._send_json(saved, 201)
-                    return
+                    status_out = 201
 
-                if path == "/api/invoice-lines":
-                    line = add_invoice_line_item(
+                elif path == "/api/invoice-lines":
+                    payload_out = add_invoice_line_item(
                         invoice_number=str(data["invoice_number"]),
                         line_no=int(data["line_no"]),
                         item_code=str(data["item_code"]),
@@ -1212,89 +1121,82 @@ def create_handler(db_path: Path):
                         billed_unit_price=float(data["billed_unit_price"]),
                         db_path=self.server_db_path,
                     )
-                    self._send_json(line, 201)
-                    return
+                    status_out = 201
 
-                if path == "/api/evaluate-lines":
+                elif path == "/api/evaluate-lines":
                     inv_num = str(data.get("invoice_number", "")).strip()
                     tol = float(data.get("price_tolerance_pct", 0.0))
-                    res = evaluate_invoice_lines(
+                    payload_out = evaluate_invoice_lines(
                         invoice_number=inv_num,
                         price_tolerance_pct=tol,
                         db_path=self.server_db_path,
                     )
-                    self._send_json(res, 200)
-                    return
+                    status_out = 200
 
-                if path == "/api/approvals":
+                elif path == "/api/approvals":
                     if "approval_id" in data:
-                        decided = decide_approval(
+                        payload_out = decide_approval(
                             approval_id=int(data["approval_id"]),
                             decision=str(data["decision"]),
                             decided_by=str(data.get("decided_by", "approver")),
                             decision_notes=str(data.get("decision_notes", "")),
                             db_path=self.server_db_path,
                         )
-                        self._send_json(decided, 200)
-                        return
+                        status_out = 200
+                    else:
+                        payload_out = request_approval(
+                            invoice_number=str(data["invoice_number"]),
+                            reason=str(data["reason"]),
+                            db_path=self.server_db_path,
+                        )
+                        status_out = 201
 
-                    created_req = request_approval(
-                        invoice_number=str(data["invoice_number"]),
-                        reason=str(data["reason"]),
-                        db_path=self.server_db_path,
-                    )
-                    self._send_json(created_req, 201)
-                    return
-
-                if path == "/api/override":
-                    updated = override_audit_status(
+                elif path == "/api/override":
+                    payload_out = override_audit_status(
                         invoice_number=str(data["invoice_number"]),
                         new_status=str(data["new_status"]),
                         override_reason=str(data["override_reason"]),
                         actor=str(data.get("actor", "auditor")),
                         db_path=self.server_db_path,
                     )
-                    self._send_json(updated, 200)
-                    return
+                    status_out = 200
 
-                if path == "/api/webhook":
+                elif path == "/api/webhook":
                     if data.get("retry") is True and "delivery_id" in data:
-                        retried = retry_webhook_event(
+                        payload_out = retry_webhook_event(
                             delivery_id=int(data["delivery_id"]),
                             webhook_url=data.get("webhook_url"),
+                            signing_secret=data.get("signing_secret"),
                             db_path=self.server_db_path,
                         )
-                        self._send_json(retried, 200)
-                        return
+                        status_out = 200
+                    else:
+                        payload_out = dispatch_webhook_event(
+                            invoice_number=str(data["invoice_number"]),
+                            event_type=str(data.get("event_type", "invoice.approved")),
+                            webhook_url=data.get("webhook_url"),
+                            signing_secret=data.get("signing_secret"),
+                            max_retries=int(data.get("max_retries", 3)),
+                            db_path=self.server_db_path,
+                        )
+                        status_out = 200
 
-                    wh = dispatch_webhook_event(
-                        invoice_number=str(data["invoice_number"]),
-                        event_type=str(data.get("event_type", "invoice.approved")),
-                        webhook_url=data.get("webhook_url"),
-                        max_retries=int(data.get("max_retries", 3)),
-                        db_path=self.server_db_path,
-                    )
-                    self._send_json(wh, 200)
-                    return
-
-                if path == "/api/import.csv":
+                elif path == "/api/import.csv":
                     record_type = str(data.get("record_type", "")).strip()
                     csv_content = str(data.get("csv_content", ""))
-                    summary = import_records_csv(
+                    payload_out = import_records_csv(
                         record_type=record_type,
                         csv_content=csv_content,
                         db_path=self.server_db_path,
                     )
-                    self._send_json(summary, 200)
-                    return
+                    status_out = 200
 
-                if path == "/api/demo":
+                elif path == "/api/demo":
                     tol = float(data.get("price_tolerance_pct", 1.0))
-                    summary = seed_demo_data(db_path=self.server_db_path, price_tolerance_pct=tol)
-                    self._send_json(summary, 200)
-                    return
+                    payload_out = seed_demo_data(db_path=self.server_db_path, price_tolerance_pct=tol)
+                    status_out = 200
 
-                if path == "/api/match":
+                elif path == "/api/match":
                     tol = float(data.get("price_tolerance_pct", 0.0))
                     threshold = (
                         float(data["auto_approval_risk_threshold"])
@@ -1304,25 +1206,34 @@ def create_handler(db_path: Path):
                     if bool(data.get("all", False)):
                         results = match_all_invoices(
                             price_tolerance_pct=tol,
+                            signing_secret=data.get("signing_secret"),
                             auto_approval_risk_threshold=threshold,
                             db_path=self.server_db_path,
                         )
-                        self._send_json({"count": len(results), "results": results}, 200)
-                        return
+                        payload_out = {"count": len(results), "results": results}
+                        status_out = 200
+                    else:
+                        invoice_number = str(data.get("invoice_number", "")).strip()
+                        if not invoice_number:
+                            raise ValueError("invoice_number is required when 'all' is not true.")
+                        payload_out = run_three_way_match(
+                            invoice_number=invoice_number,
+                            price_tolerance_pct=tol,
+                            signing_secret=data.get("signing_secret"),
+                            auto_approval_risk_threshold=threshold,
+                            db_path=self.server_db_path,
+                        )
+                        status_out = 200
 
-                    invoice_number = str(data.get("invoice_number", "")).strip()
-                    if not invoice_number:
-                        raise ValueError("invoice_number is required when 'all' is not true.")
-                    res = run_three_way_match(
-                        invoice_number=invoice_number,
-                        price_tolerance_pct=tol,
-                        auto_approval_risk_threshold=threshold,
-                        db_path=self.server_db_path,
-                    )
-                    self._send_json(res, 200)
+                else:
+                    self._send_json({"error": "Not found"}, 404)
                     return
 
-                self._send_json({"error": "Not found"}, 404)
+                if idem_key:
+                    _save_idempotent_response(
+                        self.server_db_path, idem_key, "POST", path, status_out, payload_out
+                    )
+                self._send_json(payload_out, status_out)
 
             except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
                 self._send_json({"error": str(exc)}, 400)
@@ -1336,9 +1247,9 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 8000,
     db_path: Path = DEFAULT_DB_PATH,
-) -> ThreadingHTTPServer:
+) -> ReusableThreadingHTTPServer:
     handler_cls = create_handler(db_path)
-    return ThreadingHTTPServer((host, port), handler_cls)
+    return ReusableThreadingHTTPServer((host, port), handler_cls)
 
 
 def build_parser() -> argparse.ArgumentParser:
