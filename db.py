@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Union
 
@@ -13,6 +14,8 @@ CREATE TABLE IF NOT EXISTS purchase_orders (
     ordered_qty INTEGER NOT NULL CHECK (ordered_qty > 0),
     unit_price REAL NOT NULL CHECK (unit_price >= 0),
     currency TEXT NOT NULL DEFAULT 'IDR',
+    tax_rate_pct REAL NOT NULL DEFAULT 0.0 CHECK (tax_rate_pct >= 0),
+    fx_rate_to_base REAL NOT NULL DEFAULT 1.0 CHECK (fx_rate_to_base > 0),
     status TEXT NOT NULL DEFAULT 'OPEN',
     created_at TEXT NOT NULL
 );
@@ -35,6 +38,43 @@ CREATE TABLE IF NOT EXISTS vendor_invoices (
     FOREIGN KEY (po_number) REFERENCES purchase_orders(po_number)
 );
 
+CREATE TABLE IF NOT EXISTS credit_memos (
+    memo_number TEXT PRIMARY KEY,
+    po_number TEXT NOT NULL,
+    invoice_number TEXT,
+    returned_qty INTEGER NOT NULL CHECK (returned_qty > 0),
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (po_number) REFERENCES purchase_orders(po_number),
+    FOREIGN KEY (invoice_number) REFERENCES vendor_invoices(invoice_number)
+);
+
+CREATE TABLE IF NOT EXISTS tolerance_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_name TEXT NOT NULL UNIQUE,
+    item_code TEXT,
+    currency TEXT,
+    min_invoice_amount REAL NOT NULL DEFAULT 0.0 CHECK (min_invoice_amount >= 0),
+    max_invoice_amount REAL,
+    tolerance_pct REAL NOT NULL CHECK (tolerance_pct >= 0),
+    priority INTEGER NOT NULL DEFAULT 100
+);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    invoice_number TEXT NOT NULL,
+    po_number TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    target_url TEXT,
+    payload_json TEXT NOT NULL,
+    delivery_status TEXT NOT NULL,
+    http_status INTEGER,
+    response_body TEXT,
+    delivered_at TEXT NOT NULL,
+    FOREIGN KEY (invoice_number) REFERENCES vendor_invoices(invoice_number),
+    FOREIGN KEY (po_number) REFERENCES purchase_orders(po_number)
+);
+
 CREATE TABLE IF NOT EXISTS audit_results (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     invoice_number TEXT NOT NULL,
@@ -46,18 +86,85 @@ CREATE TABLE IF NOT EXISTS audit_results (
     po_unit_price REAL NOT NULL,
     billed_unit_price REAL NOT NULL,
     price_variance_pct REAL NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'IDR',
+    tax_rate_pct REAL NOT NULL DEFAULT 0.0,
+    fx_rate_to_base REAL NOT NULL DEFAULT 1.0,
+    net_amount_base REAL NOT NULL DEFAULT 0.0,
+    tax_amount_base REAL NOT NULL DEFAULT 0.0,
+    gross_amount_base REAL NOT NULL DEFAULT 0.0,
+    risk_score REAL NOT NULL DEFAULT 0.0,
+    anomaly_flags TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
     reason TEXT NOT NULL,
+    override_status TEXT,
+    override_reason TEXT,
+    overridden_by TEXT,
+    overridden_at TEXT,
     evaluated_at TEXT NOT NULL,
+    FOREIGN KEY (invoice_number) REFERENCES vendor_invoices(invoice_number),
+    FOREIGN KEY (po_number) REFERENCES purchase_orders(po_number)
+);
+
+CREATE TABLE IF NOT EXISTS audit_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    invoice_number TEXT NOT NULL,
+    po_number TEXT NOT NULL,
+    previous_status TEXT,
+    new_status TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT 'system',
+    changed_at TEXT NOT NULL,
     FOREIGN KEY (invoice_number) REFERENCES vendor_invoices(invoice_number),
     FOREIGN KEY (po_number) REFERENCES purchase_orders(po_number)
 );
 
 CREATE INDEX IF NOT EXISTS idx_gr_po_number ON goods_receipts(po_number);
 CREATE INDEX IF NOT EXISTS idx_inv_po_number ON vendor_invoices(po_number);
+CREATE INDEX IF NOT EXISTS idx_memo_po_number ON credit_memos(po_number);
+CREATE INDEX IF NOT EXISTS idx_tol_priority ON tolerance_rules(priority ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_webhook_inv ON webhook_deliveries(invoice_number);
 CREATE INDEX IF NOT EXISTS idx_audit_status ON audit_results(status);
 CREATE INDEX IF NOT EXISTS idx_audit_vendor ON audit_results(vendor_name);
+CREATE INDEX IF NOT EXISTS idx_history_invoice ON audit_history(invoice_number);
 """
+
+
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    """Safely add columns when upgrading an existing SQLite database."""
+    po_cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(purchase_orders)").fetchall()
+    }
+    if "tax_rate_pct" not in po_cols:
+        conn.execute(
+            "ALTER TABLE purchase_orders ADD COLUMN tax_rate_pct REAL NOT NULL DEFAULT 0.0"
+        )
+    if "fx_rate_to_base" not in po_cols:
+        conn.execute(
+            "ALTER TABLE purchase_orders ADD COLUMN fx_rate_to_base REAL NOT NULL DEFAULT 1.0"
+        )
+
+    audit_cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(audit_results)").fetchall()
+    }
+    migrations = {
+        "currency": "ALTER TABLE audit_results ADD COLUMN currency TEXT NOT NULL DEFAULT 'IDR'",
+        "tax_rate_pct": "ALTER TABLE audit_results ADD COLUMN tax_rate_pct REAL NOT NULL DEFAULT 0.0",
+        "fx_rate_to_base": "ALTER TABLE audit_results ADD COLUMN fx_rate_to_base REAL NOT NULL DEFAULT 1.0",
+        "net_amount_base": "ALTER TABLE audit_results ADD COLUMN net_amount_base REAL NOT NULL DEFAULT 0.0",
+        "tax_amount_base": "ALTER TABLE audit_results ADD COLUMN tax_amount_base REAL NOT NULL DEFAULT 0.0",
+        "gross_amount_base": "ALTER TABLE audit_results ADD COLUMN gross_amount_base REAL NOT NULL DEFAULT 0.0",
+        "risk_score": "ALTER TABLE audit_results ADD COLUMN risk_score REAL NOT NULL DEFAULT 0.0",
+        "anomaly_flags": "ALTER TABLE audit_results ADD COLUMN anomaly_flags TEXT NOT NULL DEFAULT ''",
+        "override_status": "ALTER TABLE audit_results ADD COLUMN override_status TEXT",
+        "override_reason": "ALTER TABLE audit_results ADD COLUMN override_reason TEXT",
+        "overridden_by": "ALTER TABLE audit_results ADD COLUMN overridden_by TEXT",
+        "overridden_at": "ALTER TABLE audit_results ADD COLUMN overridden_at TEXT",
+    }
+    for col_name, ddl in migrations.items():
+        if col_name not in audit_cols:
+            conn.execute(ddl)
 
 
 def get_connection(db_path: Union[str, Path] = DEFAULT_DB_PATH) -> sqlite3.Connection:
@@ -70,7 +177,8 @@ def get_connection(db_path: Union[str, Path] = DEFAULT_DB_PATH) -> sqlite3.Conne
 
 
 def init_db(db_path: Union[str, Path] = DEFAULT_DB_PATH) -> None:
-    """Initialize all required tables and indexes."""
-    with get_connection(db_path) as conn:
-        conn.executescript(SCHEMA_SQL)
-        conn.commit()
+    """Initialize all required tables, migrations, and indexes."""
+    with closing(get_connection(db_path)) as conn:
+        with conn:
+            conn.executescript(SCHEMA_SQL)
+            _ensure_columns(conn)

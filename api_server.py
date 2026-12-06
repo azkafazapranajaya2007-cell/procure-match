@@ -11,12 +11,17 @@ from db import DEFAULT_DB_PATH, init_db
 from matching_engine import (
     VALID_STATUSES,
     create_purchase_order,
+    dispatch_webhook_event,
     export_discrepancies_csv,
     find_duplicate_invoices,
+    get_audit_history,
+    get_vendor_risk_scores,
     get_vendor_summary,
     import_records_csv,
     list_audit_results,
     match_all_invoices,
+    override_audit_status,
+    record_credit_memo,
     record_goods_receipt,
     record_vendor_invoice,
     run_three_way_match,
@@ -26,9 +31,9 @@ MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MB limit for JSON/CSV payloads
 
 CSV_TEMPLATES: Dict[str, str] = {
     "pos": (
-        "po_number,vendor_name,item_code,ordered_qty,unit_price,currency\n"
-        "PO-901,PT Sumber Makmur,ITM-901,50,25000,IDR\n"
-        "PO-902,CV Karya Mandiri,ITM-902,100,40000,IDR\n"
+        "po_number,vendor_name,item_code,ordered_qty,unit_price,currency,tax_rate_pct,fx_rate_to_base\n"
+        "PO-901,PT Sumber Makmur,ITM-901,50,25000,IDR,11.0,1.0\n"
+        "PO-902,CV Karya Mandiri,ITM-902,100,40000,IDR,11.0,1.0\n"
     ),
     "grs": (
         "gr_number,po_number,received_qty\n"
@@ -132,7 +137,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       gap: 14px;
     }
 
-    /* Top Bar */
     .topbar {
       background: var(--bg-card);
       border: 1px solid var(--line);
@@ -197,7 +201,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       margin-top: 2px;
     }
 
-    /* Grouped Command Bar: zero awkward gaps */
     .cmd-bar {
       display: flex;
       flex-wrap: wrap;
@@ -308,7 +311,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       text-decoration: none;
     }
 
-    /* Banner */
     .banner {
       display: none;
       background: var(--bg-card);
@@ -325,7 +327,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       background: var(--err-glow);
     }
 
-    /* KPI Grid */
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -367,7 +368,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       color: var(--pointer);
     }
 
-    /* Symmetric 3-Column Entry Row */
     .entry-row {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -419,7 +419,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       width: 100%;
     }
 
-    /* Tables */
     .panel {
       background: var(--bg-card);
       border: 1px solid var(--line);
@@ -660,6 +659,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <th>Qty (PO/GR/INV)</th>
               <th>Price (PO/INV)</th>
               <th>Var %</th>
+              <th>Risk</th>
               <th>Status</th>
               <th>Reason</th>
               <th>Action</th>
@@ -672,7 +672,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     <section class="bottom-grid">
       <div class="panel">
-        <div class="panel-head"><h2>Vendor Summary</h2></div>
+        <div class="panel-head"><h2>Vendor Summary &amp; Risk</h2></div>
         <div class="table-wrap">
           <table>
             <thead>
@@ -682,6 +682,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 <th>OK</th>
                 <th>Hold</th>
                 <th>Rej</th>
+                <th>Risk</th>
                 <th>Billed</th>
               </tr>
             </thead>
@@ -865,7 +866,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         : latestAuditRows;
 
       if (!filtered.length) {
-        tbody.innerHTML = `<tr><td colspan="10" class="empty-cell">No matching audit records found. Click "Load Demo" or create a PO, GR, and Invoice to run 3-way matching.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="11" class="empty-cell">No matching audit records found. Click "Load Demo" or create a PO, GR, and Invoice to run 3-way matching.</td></tr>`;
         return;
       }
 
@@ -878,6 +879,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <td class="mono">${r.ordered_qty}/${r.received_qty}/${r.billed_qty}</td>
           <td class="mono">${r.po_unit_price}/${r.billed_unit_price}</td>
           <td class="mono">${Number(r.price_variance_pct).toFixed(2)}%</td>
+          <td class="mono">${Number(r.risk_score || 0).toFixed(0)}</td>
           <td><span class="status-chip ${r.status}">${r.status}</span></td>
           <td>${r.reason}</td>
           <td><button type="button" class="mini-btn" onclick="rematchSingle('${String(r.invoice_number).replace(/'/g, "\\'")}')">Re-Match</button></td>
@@ -901,21 +903,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function loadVendors() {
-      const vendors = await api("/api/vendors");
+      const [vendors, risks] = await Promise.all([api("/api/vendors"), api("/api/risks")]);
+      const riskMap = {};
+      for (const item of risks) {
+        riskMap[item.vendor_name] = item;
+      }
       const tbody = document.getElementById("vendorBody");
       if (!vendors.length) {
-        tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">No vendor audit metrics yet.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">No vendor audit metrics yet.</td></tr>`;
       } else {
-        tbody.innerHTML = vendors.map(v => `
-          <tr>
-            <td>${v.vendor_name}</td>
-            <td class="mono">${v.total_invoices}</td>
-            <td class="mono">${v.approved_count}</td>
-            <td class="mono">${Number(v.hold_qty_count) + Number(v.hold_price_count)}</td>
-            <td class="mono">${v.rejected_count}</td>
-            <td class="mono">${Number(v.total_billed_amount).toLocaleString()}</td>
-          </tr>
-        `).join("");
+        tbody.innerHTML = vendors.map(v => {
+          const rk = riskMap[v.vendor_name] || { avg_risk_score: 0, risk_tier: "LOW" };
+          return `
+            <tr>
+              <td>${v.vendor_name}</td>
+              <td class="mono">${v.total_invoices}</td>
+              <td class="mono">${v.approved_count}</td>
+              <td class="mono">${Number(v.hold_qty_count) + Number(v.hold_price_count)}</td>
+              <td class="mono">${v.rejected_count}</td>
+              <td class="mono">${Number(rk.avg_risk_score).toFixed(0)} (${rk.risk_tier})</td>
+              <td class="mono">${Number(v.total_billed_amount).toLocaleString()}</td>
+            </tr>
+          `;
+        }).join("");
       }
     }
 
@@ -1017,8 +1027,20 @@ def create_handler(db_path: Path):
                     self._send_json(rows, 200)
                     return
 
+                if path == "/api/history":
+                    inv_param = query.get("invoice_number", [""])[0].strip() or None
+                    self._send_json(
+                        get_audit_history(invoice_number=inv_param, db_path=self.server_db_path),
+                        200,
+                    )
+                    return
+
                 if path == "/api/vendors":
                     self._send_json(get_vendor_summary(db_path=self.server_db_path), 200)
+                    return
+
+                if path == "/api/risks":
+                    self._send_json(get_vendor_risk_scores(db_path=self.server_db_path), 200)
                     return
 
                 if path == "/api/duplicates":
@@ -1076,6 +1098,8 @@ def create_handler(db_path: Path):
                         ordered_qty=int(data["ordered_qty"]),
                         unit_price=float(data["unit_price"]),
                         currency=str(data.get("currency", "IDR")),
+                        tax_rate_pct=float(data.get("tax_rate_pct", 0.0)),
+                        fx_rate_to_base=float(data.get("fx_rate_to_base", 1.0)),
                         db_path=self.server_db_path,
                     )
                     self._send_json(created, 201)
@@ -1092,6 +1116,18 @@ def create_handler(db_path: Path):
                     self._send_json(recorded, 201)
                     return
 
+                if path == "/api/credit-memos":
+                    memo = record_credit_memo(
+                        memo_number=str(data["memo_number"]),
+                        po_number=str(data["po_number"]),
+                        returned_qty=int(data["returned_qty"]),
+                        invoice_number=data.get("invoice_number"),
+                        reason=str(data.get("reason", "")),
+                        db_path=self.server_db_path,
+                    )
+                    self._send_json(memo, 201)
+                    return
+
                 if path == "/api/invoices":
                     saved = record_vendor_invoice(
                         invoice_number=str(data["invoice_number"]),
@@ -1103,6 +1139,27 @@ def create_handler(db_path: Path):
                         db_path=self.server_db_path,
                     )
                     self._send_json(saved, 201)
+                    return
+
+                if path == "/api/override":
+                    updated = override_audit_status(
+                        invoice_number=str(data["invoice_number"]),
+                        new_status=str(data["new_status"]),
+                        override_reason=str(data["override_reason"]),
+                        actor=str(data.get("actor", "auditor")),
+                        db_path=self.server_db_path,
+                    )
+                    self._send_json(updated, 200)
+                    return
+
+                if path == "/api/webhook":
+                    wh = dispatch_webhook_event(
+                        invoice_number=str(data["invoice_number"]),
+                        event_type=str(data.get("event_type", "invoice.approved")),
+                        webhook_url=data.get("webhook_url"),
+                        db_path=self.server_db_path,
+                    )
+                    self._send_json(wh, 200)
                     return
 
                 if path == "/api/import.csv":

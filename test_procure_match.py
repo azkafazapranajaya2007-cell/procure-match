@@ -10,13 +10,21 @@ from matching_engine import (
     STATUS_HOLD_PRICE_VARIANCE,
     STATUS_HOLD_QTY_MISMATCH,
     STATUS_REJECTED_OVERBILLED,
+    add_tolerance_rule,
     calculate_price_variance_pct,
+    compute_tax_and_fx_totals,
     create_purchase_order,
+    detect_invoice_anomalies,
+    dispatch_webhook_event,
     export_discrepancies_csv,
     find_duplicate_invoices,
+    get_audit_history,
+    get_vendor_risk_scores,
     get_vendor_summary,
     list_audit_results,
     match_all_invoices,
+    override_audit_status,
+    record_credit_memo,
     record_goods_receipt,
     record_vendor_invoice,
     run_three_way_match,
@@ -45,7 +53,11 @@ class TestProcureMatchEngine(unittest.TestCase):
                     "purchase_orders",
                     "goods_receipts",
                     "vendor_invoices",
+                    "credit_memos",
+                    "tolerance_rules",
+                    "webhook_deliveries",
                     "audit_results",
+                    "audit_history",
                 }.issubset(tables)
             )
 
@@ -106,14 +118,12 @@ class TestProcureMatchEngine(unittest.TestCase):
             "INV-004B", "PO-004", "PT Prima Supply", 20, 105000, db_path=self.db_path
         )
 
-        # +2.00% variance is within +/-2.00% tolerance -> APPROVED
         res_ok = run_three_way_match(
             "INV-004A", price_tolerance_pct=2.0, db_path=self.db_path
         )
         self.assertEqual(res_ok["status"], STATUS_APPROVED)
         self.assertEqual(res_ok["price_variance_pct"], 2.0)
 
-        # +5.00% variance exceeds +/-2.00% tolerance -> HOLD_PRICE_VARIANCE
         res_hold = run_three_way_match(
             "INV-004B", price_tolerance_pct=2.0, db_path=self.db_path
         )
@@ -181,6 +191,55 @@ class TestProcureMatchEngine(unittest.TestCase):
         self.assertEqual(calculate_price_variance_pct(100, 95), -5.0)
         with self.assertRaises(ValueError):
             calculate_price_variance_pct(-10, 100)
+
+    def test_credit_memo_override_history_anomalies_tax_fx_and_webhook(self) -> None:
+        create_purchase_order(
+            "PO-M1",
+            "PT Global Parts",
+            "PART-X",
+            20,
+            100.0,
+            currency="USD",
+            tax_rate_pct=10.0,
+            fx_rate_to_base=16000.0,
+            db_path=self.db_path,
+        )
+        record_goods_receipt("GR-M1", "PO-M1", 20, db_path=self.db_path)
+        record_credit_memo("CM-M1", "PO-M1", 2, reason="Damaged unit", db_path=self.db_path)
+        record_vendor_invoice(
+            "INV-M1", "PO-M1", "PT Global Parts", 20, 100.0, db_path=self.db_path
+        )
+
+        res = run_three_way_match("INV-M1", db_path=self.db_path)
+        self.assertEqual(res["received_qty"], 18)
+        self.assertEqual(res["status"], STATUS_REJECTED_OVERBILLED)
+
+        overridden = override_audit_status(
+            "INV-M1",
+            STATUS_APPROVED,
+            "Approved after vendor credit adjustment",
+            actor="azka",
+            db_path=self.db_path,
+        )
+        self.assertEqual(overridden["status"], STATUS_APPROVED)
+        history = get_audit_history("INV-M1", db_path=self.db_path)
+        self.assertEqual(len(history), 2)
+
+        totals = compute_tax_and_fx_totals(20, 100.0, tax_rate_pct=10.0, fx_rate_to_base=16000.0)
+        self.assertEqual(totals["net_amount_base"], 32000000.0)
+        self.assertEqual(totals["tax_amount_base"], 3200000.0)
+        self.assertEqual(totals["gross_amount_base"], 35200000.0)
+
+        wh = dispatch_webhook_event("INV-M1", db_path=self.db_path)
+        self.assertEqual(wh["delivery_status"], "RECORDED_DRY_RUN")
+
+        add_tolerance_rule("SKU_RULE", tolerance_pct=5.0, item_code="PART-X", priority=10, db_path=self.db_path)
+        anomalies = detect_invoice_anomalies("INV-M1", db_path=self.db_path)
+        self.assertEqual(anomalies["invoice_number"], "INV-M1")
+
+        risks = get_vendor_risk_scores(db_path=self.db_path)
+        self.assertEqual(len(risks), 1)
+        self.assertEqual(risks[0]["vendor_name"], "PT Global Parts")
 
 
 if __name__ == "__main__":

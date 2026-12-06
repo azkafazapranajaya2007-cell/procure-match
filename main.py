@@ -6,8 +6,12 @@ from db import DEFAULT_DB_PATH, init_db
 from matching_engine import (
     VALID_STATUSES,
     create_purchase_order,
+    get_audit_history,
+    get_vendor_risk_scores,
     list_audit_results,
     match_all_invoices,
+    override_audit_status,
+    record_credit_memo,
     record_goods_receipt,
     record_vendor_invoice,
     run_three_way_match,
@@ -25,6 +29,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "menu_5": "5. Jalankan 3-Way Match (Semua Invoice)",
         "menu_6": "6. Lihat Hasil Audit",
         "menu_7": "7. Ganti Bahasa (ID / EN)",
+        "menu_8": "8. Catat Credit Memo / Retur",
+        "menu_9": "9. Override Status Audit & Lihat Riwayat/Risiko",
         "menu_0": "0. Keluar",
         "choose": "Pilih menu: ",
         "invalid_choice": "Pilihan menu tidak valid.",
@@ -43,10 +49,18 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "inv_qty": "Jumlah Ditagih (Qty): ",
         "inv_price": "Harga Satuan di Invoice: ",
         "inv_saved": "Invoice berhasil dicatat: {invoice_number} (PO: {po_number})",
-        "match_done": "Hasil Match [{invoice_number}] -> {status} | Varians: {price_variance_pct:+.2f}% | {reason}",
+        "match_done": "Hasil Match [{invoice_number}] -> {status} | Varians: {price_variance_pct:+.2f}% | Risiko: {risk_score:.0f} | {reason}",
         "batch_done": "Selesai memproses {count} invoice.",
         "no_audit": "Belum ada data hasil audit.",
         "filter_status": "Filter status (kosongkan untuk semua, mis. APPROVED / HOLD_QTY_MISMATCH / HOLD_PRICE_VARIANCE / REJECTED_OVERBILLED): ",
+        "memo_num": "Nomor Credit Memo: ",
+        "ret_qty": "Jumlah Retur (Qty): ",
+        "memo_reason": "Alasan Retur: ",
+        "memo_saved": "Credit Memo tersimpan: {memo_number} (-{returned_qty} qty)",
+        "sub_action": "Aksi (1=Override Status, 2=Riwayat Audit, 3=Skor Risiko Vendor): ",
+        "new_status": "Status Baru (APPROVED / HOLD_QTY_MISMATCH / HOLD_PRICE_VARIANCE / REJECTED_OVERBILLED): ",
+        "override_reason": "Alasan Override: ",
+        "override_done": "Status {invoice_number} diubah menjadi {status}",
         "err_prefix": "Error: {msg}",
         "lang_switched": "Bahasa diubah menjadi: {lang}",
     },
@@ -60,6 +74,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "menu_5": "5. Run 3-Way Match (All Invoices)",
         "menu_6": "6. View Audit Results",
         "menu_7": "7. Switch Language (ID / EN)",
+        "menu_8": "8. Record Credit Memo / Return",
+        "menu_9": "9. Override Audit Status & View History/Risk",
         "menu_0": "0. Exit",
         "choose": "Select option: ",
         "invalid_choice": "Invalid menu option.",
@@ -78,10 +94,18 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "inv_qty": "Billed Qty: ",
         "inv_price": "Billed Unit Price: ",
         "inv_saved": "Invoice recorded: {invoice_number} (PO: {po_number})",
-        "match_done": "Match Result [{invoice_number}] -> {status} | Variance: {price_variance_pct:+.2f}% | {reason}",
+        "match_done": "Match Result [{invoice_number}] -> {status} | Variance: {price_variance_pct:+.2f}% | Risk: {risk_score:.0f} | {reason}",
         "batch_done": "Processed {count} invoice(s).",
         "no_audit": "No audit records found.",
         "filter_status": "Filter status (leave blank for all, e.g. APPROVED / HOLD_QTY_MISMATCH / HOLD_PRICE_VARIANCE / REJECTED_OVERBILLED): ",
+        "memo_num": "Credit Memo Number: ",
+        "ret_qty": "Returned Qty: ",
+        "memo_reason": "Return Reason: ",
+        "memo_saved": "Credit Memo saved: {memo_number} (-{returned_qty} qty)",
+        "sub_action": "Action (1=Override Status, 2=Audit History, 3=Vendor Risk): ",
+        "new_status": "New Status (APPROVED / HOLD_QTY_MISMATCH / HOLD_PRICE_VARIANCE / REJECTED_OVERBILLED): ",
+        "override_reason": "Override Reason: ",
+        "override_done": "Updated {invoice_number} status to {status}",
         "err_prefix": "Error: {msg}",
         "lang_switched": "Language switched to: {lang}",
     },
@@ -109,7 +133,7 @@ def _print_audit_rows(rows: List[Dict[str, object]]) -> None:
             f"#{row['id']} | INV: {row['invoice_number']} | PO: {row['po_number']} | "
             f"Vendor: {row['vendor_name']} | Status: {row['status']} | "
             f"Qty(PO/GR/INV): {row['ordered_qty']}/{row['received_qty']}/{row['billed_qty']} | "
-            f"Var: {float(row['price_variance_pct']):+.2f}%"
+            f"Var: {float(row['price_variance_pct']):+.2f}% | Risk: {float(row.get('risk_score') or 0.0):.0f}"
         )
         print(f"    Reason: {row['reason']}")
     print("-" * 88)
@@ -134,6 +158,8 @@ def run_cli(
         print(_t(current_lang, "menu_5"))
         print(_t(current_lang, "menu_6"))
         print(_t(current_lang, "menu_7"))
+        print(_t(current_lang, "menu_8"))
+        print(_t(current_lang, "menu_9"))
         print(_t(current_lang, "menu_0"))
 
         choice = input(_t(current_lang, "choose")).strip()
@@ -217,6 +243,49 @@ def run_cli(
             elif choice == "7":
                 current_lang = "EN" if current_lang == "ID" else "ID"
                 print(_t(current_lang, "lang_switched").format(lang=current_lang))
+
+            elif choice == "8":
+                memo_number = input(_t(current_lang, "memo_num")).strip()
+                po_number = input(_t(current_lang, "po_num")).strip()
+                returned_qty = _prompt_int(_t(current_lang, "ret_qty"))
+                reason = input(_t(current_lang, "memo_reason")).strip()
+                saved_memo = record_credit_memo(
+                    memo_number=memo_number,
+                    po_number=po_number,
+                    returned_qty=returned_qty,
+                    reason=reason,
+                    db_path=db_path,
+                )
+                print(_t(current_lang, "memo_saved").format(**saved_memo))
+
+            elif choice == "9":
+                sub = input(_t(current_lang, "sub_action")).strip()
+                if sub == "1":
+                    inv_num = input(_t(current_lang, "inv_num")).strip()
+                    new_st = input(_t(current_lang, "new_status")).strip().upper()
+                    ov_reason = input(_t(current_lang, "override_reason")).strip()
+                    updated = override_audit_status(
+                        invoice_number=inv_num,
+                        new_status=new_st,
+                        override_reason=ov_reason,
+                        db_path=db_path,
+                    )
+                    print(_t(current_lang, "override_done").format(**updated))
+                elif sub == "2":
+                    inv_filter = input(_t(current_lang, "inv_num")).strip() or None
+                    for h in get_audit_history(invoice_number=inv_filter, db_path=db_path):
+                        print(
+                            f"[{h['changed_at']}] {h['invoice_number']} | "
+                            f"{h['previous_status']} -> {h['new_status']} ({h['actor']}): {h['reason']}"
+                        )
+                elif sub == "3":
+                    for rk in get_vendor_risk_scores(db_path=db_path):
+                        print(
+                            f"{rk['vendor_name']} | Avg Risk: {rk['avg_risk_score']:.2f} "
+                            f"({rk['risk_tier']}) | Approved: {rk['approved_count']}/{rk['total_invoices']}"
+                        )
+                else:
+                    print(_t(current_lang, "invalid_choice"))
 
             elif choice == "0":
                 print(_t(current_lang, "bye"))
