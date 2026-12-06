@@ -2,7 +2,7 @@ import csv
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from db import DEFAULT_DB_PATH, get_connection, init_db
 
@@ -40,6 +40,9 @@ def calculate_price_variance_pct(
     po_price = _to_decimal(po_unit_price)
     billed_price = _to_decimal(billed_unit_price)
 
+    if po_price < Decimal("0") or billed_price < Decimal("0"):
+        raise ValueError("Unit prices cannot be negative.")
+
     if po_price == Decimal("0"):
         return 0.0 if billed_price == Decimal("0") else 100.0
 
@@ -57,6 +60,12 @@ def create_purchase_order(
     db_path: Union[str, Path] = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
     """Insert a new Purchase Order record."""
+    if not po_number or not po_number.strip():
+        raise ValueError("po_number is required.")
+    if not vendor_name or not vendor_name.strip():
+        raise ValueError("vendor_name is required.")
+    if not item_code or not item_code.strip():
+        raise ValueError("item_code is required.")
     if ordered_qty <= 0:
         raise ValueError("ordered_qty must be greater than 0.")
     if unit_price < 0:
@@ -104,6 +113,8 @@ def record_goods_receipt(
     db_path: Union[str, Path] = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
     """Record a Goods Receipt (GR) against an existing Purchase Order."""
+    if not gr_number or not gr_number.strip():
+        raise ValueError("gr_number is required.")
     if received_qty < 0:
         raise ValueError("received_qty cannot be negative.")
 
@@ -144,6 +155,10 @@ def record_vendor_invoice(
     db_path: Union[str, Path] = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
     """Record a Vendor Invoice against an existing Purchase Order."""
+    if not invoice_number or not invoice_number.strip():
+        raise ValueError("invoice_number is required.")
+    if not vendor_name or not vendor_name.strip():
+        raise ValueError("vendor_name is required.")
     if billed_qty <= 0:
         raise ValueError("billed_qty must be greater than 0.")
     if billed_unit_price < 0:
@@ -205,7 +220,7 @@ def find_duplicate_invoices(
             FROM vendor_invoices
             GROUP BY po_number, vendor_name, billed_qty, billed_unit_price
             HAVING COUNT(*) > 1
-            ORDER BY po_number
+            ORDER BY po_number, vendor_name
             """
         ).fetchall()
     return [dict(row) for row in rows]
@@ -218,13 +233,15 @@ def _classify_match(
     po_unit_price: float,
     billed_unit_price: float,
     price_tolerance_pct: float,
-) -> tuple[str, str, float]:
+) -> Tuple[str, str, float]:
     """Determine 3-way matching status, reason, and price variance percentage."""
+    if price_tolerance_pct < 0:
+        raise ValueError("price_tolerance_pct cannot be negative.")
+
     variance_pct = calculate_price_variance_pct(po_unit_price, billed_unit_price)
-    tolerance = _to_decimal(abs(price_tolerance_pct))
+    tolerance = _to_decimal(price_tolerance_pct)
     abs_variance = abs(_to_decimal(variance_pct))
 
-    # Overbilled beyond both ordered and received quantities
     if billed_qty > ordered_qty or billed_qty > received_qty:
         return (
             STATUS_REJECTED_OVERBILLED,
@@ -235,7 +252,6 @@ def _classify_match(
             variance_pct,
         )
 
-    # Quantity discrepancy between PO, GR, and Invoice (without exceeding)
     if not (ordered_qty == received_qty == billed_qty):
         return (
             STATUS_HOLD_QTY_MISMATCH,
@@ -246,7 +262,6 @@ def _classify_match(
             variance_pct,
         )
 
-    # Unit price variance outside allowed tolerance band
     if abs_variance > tolerance:
         return (
             STATUS_HOLD_PRICE_VARIANCE,
@@ -270,6 +285,9 @@ def run_three_way_match(
     db_path: Union[str, Path] = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
     """Run 3-way matching for a single vendor invoice and save to audit_results."""
+    if price_tolerance_pct < 0:
+        raise ValueError("price_tolerance_pct cannot be negative.")
+
     init_db(db_path)
     with get_connection(db_path) as conn:
         inv_row = conn.execute(
@@ -360,6 +378,9 @@ def match_all_invoices(
     db_path: Union[str, Path] = DEFAULT_DB_PATH,
 ) -> List[Dict[str, Any]]:
     """Run 3-way matching across all recorded vendor invoices."""
+    if price_tolerance_pct < 0:
+        raise ValueError("price_tolerance_pct cannot be negative.")
+
     init_db(db_path)
     with get_connection(db_path) as conn:
         rows = conn.execute(
@@ -431,6 +452,8 @@ def export_discrepancies_csv(
     """Export all non-APPROVED audit results to a CSV file."""
     init_db(db_path)
     target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
     with get_connection(db_path) as conn:
         rows = conn.execute(
             """
