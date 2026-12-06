@@ -1,23 +1,13 @@
-# Byte-compiled / cache
 __pycache__/
 *.py[cod]
-*$py.class
-
-# SQLite databases & journals (keep temp/local DBs out of git)
-*.db
 *.sqlite
 *.sqlite3
+*.db
 *.db-journal
 *.db-wal
 *.db-shm
-
-# Exported reports & local scratch files
-*.csv
-*.log
+.pytest_cache/
+.coverage
 .env
-
-# IDE & OS artifacts
-.vscode/
-.idea/
-Thumbs.db
-Desktop.ini
+*.csv
+!template_*.csv

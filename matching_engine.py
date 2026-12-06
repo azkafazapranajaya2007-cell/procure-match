@@ -152,6 +152,7 @@ def record_vendor_invoice(
     billed_qty: int,
     billed_unit_price: float,
     invoice_date: Optional[str] = None,
+    strict_vendor: bool = False,
     db_path: Union[str, Path] = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
     """Record a Vendor Invoice against an existing Purchase Order."""
@@ -164,15 +165,26 @@ def record_vendor_invoice(
     if billed_unit_price < 0:
         raise ValueError("billed_unit_price cannot be negative.")
 
+    clean_inv = invoice_number.strip()
+    clean_po = po_number.strip()
+    clean_vendor = vendor_name.strip()
     inv_date = invoice_date or _utc_now_iso()
+
     init_db(db_path)
     with get_connection(db_path) as conn:
         po_row = conn.execute(
-            "SELECT po_number FROM purchase_orders WHERE po_number = ?",
-            (po_number.strip(),),
+            "SELECT po_number, vendor_name FROM purchase_orders WHERE po_number = ?",
+            (clean_po,),
         ).fetchone()
         if po_row is None:
             raise ValueError(f"Purchase order '{po_number}' does not exist.")
+
+        po_vendor = str(po_row["vendor_name"]).strip()
+        vendor_mismatch = po_vendor.lower() != clean_vendor.lower()
+        if strict_vendor and vendor_mismatch:
+            raise ValueError(
+                f"Vendor '{clean_vendor}' does not match PO '{clean_po}' vendor '{po_vendor}'."
+            )
 
         conn.execute(
             """
@@ -182,9 +194,9 @@ def record_vendor_invoice(
             ) VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
-                invoice_number.strip(),
-                po_number.strip(),
-                vendor_name.strip(),
+                clean_inv,
+                clean_po,
+                clean_vendor,
                 int(billed_qty),
                 float(billed_unit_price),
                 inv_date,
@@ -193,9 +205,11 @@ def record_vendor_invoice(
         conn.commit()
 
     return {
-        "invoice_number": invoice_number.strip(),
-        "po_number": po_number.strip(),
-        "vendor_name": vendor_name.strip(),
+        "invoice_number": clean_inv,
+        "po_number": clean_po,
+        "vendor_name": clean_vendor,
+        "po_vendor_name": po_vendor,
+        "vendor_mismatch": vendor_mismatch,
         "billed_qty": int(billed_qty),
         "billed_unit_price": float(billed_unit_price),
         "invoice_date": inv_date,
@@ -282,17 +296,19 @@ def _classify_match(
 def run_three_way_match(
     invoice_number: str,
     price_tolerance_pct: float = 0.0,
+    replace_existing: bool = True,
     db_path: Union[str, Path] = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
     """Run 3-way matching for a single vendor invoice and save to audit_results."""
     if price_tolerance_pct < 0:
         raise ValueError("price_tolerance_pct cannot be negative.")
 
+    clean_inv = invoice_number.strip()
     init_db(db_path)
     with get_connection(db_path) as conn:
         inv_row = conn.execute(
             "SELECT * FROM vendor_invoices WHERE invoice_number = ?",
-            (invoice_number.strip(),),
+            (clean_inv,),
         ).fetchone()
         if inv_row is None:
             raise ValueError(f"Invoice '{invoice_number}' not found.")
@@ -313,13 +329,35 @@ def run_three_way_match(
             (inv_row["po_number"],),
         ).fetchone()
 
+        dupe_row = conn.execute(
+            """
+            SELECT COUNT(*) AS match_group_count
+            FROM vendor_invoices
+            WHERE po_number = ?
+              AND vendor_name = ?
+              AND billed_qty = ?
+              AND billed_unit_price = ?
+            """,
+            (
+                inv_row["po_number"],
+                inv_row["vendor_name"],
+                inv_row["billed_qty"],
+                inv_row["billed_unit_price"],
+            ),
+        ).fetchone()
+
         ordered_qty = int(po_row["ordered_qty"])
         received_qty = int(gr_row["total_received"])
         billed_qty = int(inv_row["billed_qty"])
         po_unit_price = float(po_row["unit_price"])
         billed_unit_price = float(inv_row["billed_unit_price"])
+        is_duplicate = int(dupe_row["match_group_count"]) > 1
+        vendor_mismatch = (
+            str(po_row["vendor_name"]).strip().lower()
+            != str(inv_row["vendor_name"]).strip().lower()
+        )
 
-        status, reason, variance_pct = _classify_match(
+        status, base_reason, variance_pct = _classify_match(
             ordered_qty=ordered_qty,
             received_qty=received_qty,
             billed_qty=billed_qty,
@@ -327,6 +365,21 @@ def run_three_way_match(
             billed_unit_price=billed_unit_price,
             price_tolerance_pct=price_tolerance_pct,
         )
+
+        notes: List[str] = [base_reason]
+        if is_duplicate:
+            notes.append("Duplicate invoice pattern detected.")
+        if vendor_mismatch:
+            notes.append(
+                f"Vendor mismatch vs PO ({po_row['vendor_name']})."
+            )
+        reason = " ".join(notes)
+
+        if replace_existing:
+            conn.execute(
+                "DELETE FROM audit_results WHERE invoice_number = ?",
+                (clean_inv,),
+            )
 
         evaluated_at = _utc_now_iso()
         cursor = conn.execute(
@@ -367,6 +420,8 @@ def run_three_way_match(
         "po_unit_price": po_unit_price,
         "billed_unit_price": billed_unit_price,
         "price_variance_pct": variance_pct,
+        "is_duplicate": is_duplicate,
+        "vendor_mismatch": vendor_mismatch,
         "status": status,
         "reason": reason,
         "evaluated_at": evaluated_at,
@@ -375,6 +430,7 @@ def run_three_way_match(
 
 def match_all_invoices(
     price_tolerance_pct: float = 0.0,
+    replace_existing: bool = True,
     db_path: Union[str, Path] = DEFAULT_DB_PATH,
 ) -> List[Dict[str, Any]]:
     """Run 3-way matching across all recorded vendor invoices."""
@@ -393,6 +449,7 @@ def match_all_invoices(
             run_three_way_match(
                 invoice_number=row["invoice_number"],
                 price_tolerance_pct=price_tolerance_pct,
+                replace_existing=replace_existing,
                 db_path=db_path,
             )
         )
@@ -486,3 +543,68 @@ def export_discrepancies_csv(
             writer.writerow(dict(row))
 
     return target
+
+
+def import_records_csv(
+    record_type: str,
+    csv_content: str,
+    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+) -> Dict[str, Any]:
+    """Import PO, GR, or Invoice rows from CSV text and return summary counts."""
+    normalized_type = record_type.strip().lower()
+    if normalized_type not in {"pos", "grs", "invoices"}:
+        raise ValueError(
+            "Invalid record_type. Expected one of: 'pos', 'grs', 'invoices'."
+        )
+
+    reader = csv.DictReader(csv_content.splitlines())
+    if not reader.fieldnames:
+        raise ValueError("CSV file is empty or missing a header row.")
+
+    imported = 0
+    errors: List[Dict[str, Any]] = []
+
+    for idx, raw_row in enumerate(reader, start=2):
+        row = {
+            (k.strip().lower() if k else ""): (v.strip() if isinstance(v, str) else "")
+            for k, v in raw_row.items()
+        }
+        try:
+            if normalized_type == "pos":
+                create_purchase_order(
+                    po_number=row["po_number"],
+                    vendor_name=row["vendor_name"],
+                    item_code=row["item_code"],
+                    ordered_qty=int(row["ordered_qty"]),
+                    unit_price=float(row["unit_price"]),
+                    currency=row.get("currency") or "IDR",
+                    db_path=db_path,
+                )
+            elif normalized_type == "grs":
+                record_goods_receipt(
+                    gr_number=row["gr_number"],
+                    po_number=row["po_number"],
+                    received_qty=int(row["received_qty"]),
+                    received_at=row.get("received_at") or None,
+                    db_path=db_path,
+                )
+            elif normalized_type == "invoices":
+                record_vendor_invoice(
+                    invoice_number=row["invoice_number"],
+                    po_number=row["po_number"],
+                    vendor_name=row["vendor_name"],
+                    billed_qty=int(row["billed_qty"]),
+                    billed_unit_price=float(row["billed_unit_price"]),
+                    invoice_date=row.get("invoice_date") or None,
+                    db_path=db_path,
+                )
+            imported += 1
+        except Exception as exc:
+            errors.append({"row": idx, "error": str(exc)})
+
+    return {
+        "record_type": normalized_type,
+        "imported": imported,
+        "failed": len(errors),
+        "errors": errors,
+    }
