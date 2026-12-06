@@ -6,17 +6,25 @@ import unittest
 
 from db import get_connection, init_db
 from matching_engine import (
+    APPROVAL_APPROVED,
+    APPROVAL_PENDING,
     STATUS_APPROVED,
     STATUS_HOLD_PRICE_VARIANCE,
     STATUS_HOLD_QTY_MISMATCH,
     STATUS_REJECTED_OVERBILLED,
+    add_invoice_line_item,
+    add_po_line_item,
     add_tolerance_rule,
     calculate_price_variance_pct,
     compute_tax_and_fx_totals,
     create_purchase_order,
+    decide_approval,
     detect_invoice_anomalies,
     dispatch_webhook_event,
+    evaluate_invoice_lines,
+    export_audit_trail_csv,
     export_discrepancies_csv,
+    export_vendor_risk_report_csv,
     find_duplicate_invoices,
     get_audit_history,
     get_vendor_risk_scores,
@@ -27,6 +35,8 @@ from matching_engine import (
     record_credit_memo,
     record_goods_receipt,
     record_vendor_invoice,
+    request_approval,
+    retry_webhook_event,
     run_three_way_match,
 )
 
@@ -51,10 +61,13 @@ class TestProcureMatchEngine(unittest.TestCase):
             self.assertTrue(
                 {
                     "purchase_orders",
+                    "po_line_items",
                     "goods_receipts",
                     "vendor_invoices",
+                    "invoice_line_items",
                     "credit_memos",
                     "tolerance_rules",
+                    "approval_requests",
                     "webhook_deliveries",
                     "audit_results",
                     "audit_history",
@@ -232,6 +245,8 @@ class TestProcureMatchEngine(unittest.TestCase):
 
         wh = dispatch_webhook_event("INV-M1", db_path=self.db_path)
         self.assertEqual(wh["delivery_status"], "RECORDED_DRY_RUN")
+        retried = retry_webhook_event(int(wh["id"]), db_path=self.db_path)
+        self.assertEqual(retried["retry_count"], 1)
 
         add_tolerance_rule("SKU_RULE", tolerance_pct=5.0, item_code="PART-X", priority=10, db_path=self.db_path)
         anomalies = detect_invoice_anomalies("INV-M1", db_path=self.db_path)
@@ -240,6 +255,45 @@ class TestProcureMatchEngine(unittest.TestCase):
         risks = get_vendor_risk_scores(db_path=self.db_path)
         self.assertEqual(len(risks), 1)
         self.assertEqual(risks[0]["vendor_name"], "PT Global Parts")
+
+    def test_multiline_approval_workflow_and_reports_csv(self) -> None:
+        create_purchase_order(
+            "PO-L1",
+            "PT Multi Line",
+            "BUNDLE-1",
+            15,
+            50000.0,
+            currency="IDR",
+            tax_rate_pct=11.0,
+            fx_rate_to_base=1.0,
+            db_path=self.db_path,
+        )
+        add_po_line_item("PO-L1", 1, "ITM-1", 10, 50000.0, tax_rate_pct=11.0, db_path=self.db_path)
+        add_po_line_item("PO-L1", 2, "ITM-2", 5, 50000.0, tax_rate_pct=11.0, db_path=self.db_path)
+
+        record_goods_receipt("GR-L1", "PO-L1", 15, db_path=self.db_path)
+        record_vendor_invoice("INV-L1", "PO-L1", "PT Multi Line", 15, 50000.0, db_path=self.db_path)
+        add_invoice_line_item("INV-L1", 1, "ITM-1", 10, 50000.0, db_path=self.db_path)
+        add_invoice_line_item("INV-L1", 2, "ITM-2", 5, 50000.0, db_path=self.db_path)
+
+        line_eval = evaluate_invoice_lines("INV-L1", db_path=self.db_path)
+        self.assertEqual(line_eval["line_count"], 2)
+        self.assertEqual(line_eval["overall_status"], STATUS_APPROVED)
+        self.assertEqual(line_eval["net_amount_base"], 750000.0)
+
+        run_three_way_match("INV-L1", db_path=self.db_path)
+        req = request_approval("INV-L1", "Executive sign-off required", db_path=self.db_path)
+        self.assertEqual(req["status"], APPROVAL_PENDING)
+
+        dec = decide_approval(int(req["id"]), APPROVAL_APPROVED, decided_by="director", db_path=self.db_path)
+        self.assertEqual(dec["status"], APPROVAL_APPROVED)
+
+        risk_csv = Path(self.temp_dir.name) / "risks.csv"
+        hist_csv = Path(self.temp_dir.name) / "history.csv"
+        export_vendor_risk_report_csv(risk_csv, db_path=self.db_path)
+        export_audit_trail_csv(hist_csv, invoice_number="INV-L1", db_path=self.db_path)
+        self.assertTrue(risk_csv.exists())
+        self.assertTrue(hist_csv.exists())
 
 
 if __name__ == "__main__":

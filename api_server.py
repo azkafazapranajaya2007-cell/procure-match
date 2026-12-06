@@ -10,20 +10,29 @@ from urllib.parse import parse_qs, urlparse
 from db import DEFAULT_DB_PATH, init_db
 from matching_engine import (
     VALID_STATUSES,
+    add_invoice_line_item,
+    add_po_line_item,
     create_purchase_order,
+    decide_approval,
     dispatch_webhook_event,
+    evaluate_invoice_lines,
+    export_audit_trail_csv,
     export_discrepancies_csv,
+    export_vendor_risk_report_csv,
     find_duplicate_invoices,
     get_audit_history,
     get_vendor_risk_scores,
     get_vendor_summary,
     import_records_csv,
+    list_approval_requests,
     list_audit_results,
     match_all_invoices,
     override_audit_status,
     record_credit_memo,
     record_goods_receipt,
     record_vendor_invoice,
+    request_approval,
+    retry_webhook_event,
     run_three_way_match,
 )
 
@@ -558,6 +567,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <a href="/api/discrepancies.csv" download="discrepancies.csv">
             <button type="button">Export CSV</button>
           </a>
+          <a href="/api/reports/risks.csv" download="vendor_risks.csv">
+            <button type="button">Risk CSV</button>
+          </a>
+          <a href="/api/reports/history.csv" download="audit_history.csv">
+            <button type="button">History CSV</button>
+          </a>
           <button type="button" onclick="loadDemoData()">Load Demo</button>
           <button type="button" onclick="refreshAll()">Refresh</button>
         </div>
@@ -987,6 +1002,16 @@ def create_handler(db_path: Path):
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_csv_file(self, csv_path: Path, download_name: str) -> None:
+            csv_bytes = csv_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(csv_bytes)))
+            self.end_headers()
+            self.wfile.write(csv_bytes)
+
         def _read_json_body(self) -> Dict[str, Any]:
             content_length = int(self.headers.get("Content-Length", "0"))
             if content_length <= 0:
@@ -1035,6 +1060,14 @@ def create_handler(db_path: Path):
                     )
                     return
 
+                if path == "/api/approvals":
+                    st_param = query.get("status", [""])[0].strip() or None
+                    self._send_json(
+                        list_approval_requests(status=st_param, db_path=self.server_db_path),
+                        200,
+                    )
+                    return
+
                 if path == "/api/vendors":
                     self._send_json(get_vendor_summary(db_path=self.server_db_path), 200)
                     return
@@ -1066,14 +1099,26 @@ def create_handler(db_path: Path):
                     with tempfile.TemporaryDirectory() as tmp:
                         csv_path = Path(tmp) / "discrepancies.csv"
                         export_discrepancies_csv(csv_path, db_path=self.server_db_path)
-                        csv_bytes = csv_path.read_bytes()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/csv; charset=utf-8")
-                    self.send_header("Content-Disposition", 'attachment; filename="discrepancies.csv"')
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(csv_bytes)))
-                    self.end_headers()
-                    self.wfile.write(csv_bytes)
+                        self._send_csv_file(csv_path, "discrepancies.csv")
+                    return
+
+                if path == "/api/reports/risks.csv":
+                    with tempfile.TemporaryDirectory() as tmp:
+                        csv_path = Path(tmp) / "vendor_risks.csv"
+                        export_vendor_risk_report_csv(csv_path, db_path=self.server_db_path)
+                        self._send_csv_file(csv_path, "vendor_risks.csv")
+                    return
+
+                if path == "/api/reports/history.csv":
+                    inv_param = query.get("invoice_number", [""])[0].strip() or None
+                    with tempfile.TemporaryDirectory() as tmp:
+                        csv_path = Path(tmp) / "audit_history.csv"
+                        export_audit_trail_csv(
+                            csv_path,
+                            invoice_number=inv_param,
+                            db_path=self.server_db_path,
+                        )
+                        self._send_csv_file(csv_path, "audit_history.csv")
                     return
 
                 self._send_json({"error": "Not found"}, 404)
@@ -1103,6 +1148,23 @@ def create_handler(db_path: Path):
                         db_path=self.server_db_path,
                     )
                     self._send_json(created, 201)
+                    return
+
+                if path == "/api/po-lines":
+                    line = add_po_line_item(
+                        po_number=str(data["po_number"]),
+                        line_no=int(data["line_no"]),
+                        item_code=str(data["item_code"]),
+                        ordered_qty=int(data["ordered_qty"]),
+                        unit_price=float(data["unit_price"]),
+                        tax_rate_pct=(
+                            float(data["tax_rate_pct"])
+                            if data.get("tax_rate_pct") is not None
+                            else None
+                        ),
+                        db_path=self.server_db_path,
+                    )
+                    self._send_json(line, 201)
                     return
 
                 if path == "/api/grs":
@@ -1141,6 +1203,49 @@ def create_handler(db_path: Path):
                     self._send_json(saved, 201)
                     return
 
+                if path == "/api/invoice-lines":
+                    line = add_invoice_line_item(
+                        invoice_number=str(data["invoice_number"]),
+                        line_no=int(data["line_no"]),
+                        item_code=str(data["item_code"]),
+                        billed_qty=int(data["billed_qty"]),
+                        billed_unit_price=float(data["billed_unit_price"]),
+                        db_path=self.server_db_path,
+                    )
+                    self._send_json(line, 201)
+                    return
+
+                if path == "/api/evaluate-lines":
+                    inv_num = str(data.get("invoice_number", "")).strip()
+                    tol = float(data.get("price_tolerance_pct", 0.0))
+                    res = evaluate_invoice_lines(
+                        invoice_number=inv_num,
+                        price_tolerance_pct=tol,
+                        db_path=self.server_db_path,
+                    )
+                    self._send_json(res, 200)
+                    return
+
+                if path == "/api/approvals":
+                    if "approval_id" in data:
+                        decided = decide_approval(
+                            approval_id=int(data["approval_id"]),
+                            decision=str(data["decision"]),
+                            decided_by=str(data.get("decided_by", "approver")),
+                            decision_notes=str(data.get("decision_notes", "")),
+                            db_path=self.server_db_path,
+                        )
+                        self._send_json(decided, 200)
+                        return
+
+                    created_req = request_approval(
+                        invoice_number=str(data["invoice_number"]),
+                        reason=str(data["reason"]),
+                        db_path=self.server_db_path,
+                    )
+                    self._send_json(created_req, 201)
+                    return
+
                 if path == "/api/override":
                     updated = override_audit_status(
                         invoice_number=str(data["invoice_number"]),
@@ -1153,10 +1258,20 @@ def create_handler(db_path: Path):
                     return
 
                 if path == "/api/webhook":
+                    if data.get("retry") is True and "delivery_id" in data:
+                        retried = retry_webhook_event(
+                            delivery_id=int(data["delivery_id"]),
+                            webhook_url=data.get("webhook_url"),
+                            db_path=self.server_db_path,
+                        )
+                        self._send_json(retried, 200)
+                        return
+
                     wh = dispatch_webhook_event(
                         invoice_number=str(data["invoice_number"]),
                         event_type=str(data.get("event_type", "invoice.approved")),
                         webhook_url=data.get("webhook_url"),
+                        max_retries=int(data.get("max_retries", 3)),
                         db_path=self.server_db_path,
                     )
                     self._send_json(wh, 200)
@@ -1181,9 +1296,15 @@ def create_handler(db_path: Path):
 
                 if path == "/api/match":
                     tol = float(data.get("price_tolerance_pct", 0.0))
+                    threshold = (
+                        float(data["auto_approval_risk_threshold"])
+                        if data.get("auto_approval_risk_threshold") is not None
+                        else None
+                    )
                     if bool(data.get("all", False)):
                         results = match_all_invoices(
                             price_tolerance_pct=tol,
+                            auto_approval_risk_threshold=threshold,
                             db_path=self.server_db_path,
                         )
                         self._send_json({"count": len(results), "results": results}, 200)
@@ -1195,6 +1316,7 @@ def create_handler(db_path: Path):
                     res = run_three_way_match(
                         invoice_number=invoice_number,
                         price_tolerance_pct=tol,
+                        auto_approval_risk_threshold=threshold,
                         db_path=self.server_db_path,
                     )
                     self._send_json(res, 200)

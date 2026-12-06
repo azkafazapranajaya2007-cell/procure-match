@@ -5,15 +5,23 @@ from typing import Dict, List, Optional
 from db import DEFAULT_DB_PATH, init_db
 from matching_engine import (
     VALID_STATUSES,
+    add_invoice_line_item,
+    add_po_line_item,
     create_purchase_order,
+    decide_approval,
+    evaluate_invoice_lines,
+    export_audit_trail_csv,
+    export_vendor_risk_report_csv,
     get_audit_history,
     get_vendor_risk_scores,
+    list_approval_requests,
     list_audit_results,
     match_all_invoices,
     override_audit_status,
     record_credit_memo,
     record_goods_receipt,
     record_vendor_invoice,
+    request_approval,
     run_three_way_match,
 )
 
@@ -31,6 +39,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "menu_7": "7. Ganti Bahasa (ID / EN)",
         "menu_8": "8. Catat Credit Memo / Retur",
         "menu_9": "9. Override Status Audit & Lihat Riwayat/Risiko",
+        "menu_10": "10. Multi-Line, Approval Workflow & Ekspor Laporan",
         "menu_0": "0. Keluar",
         "choose": "Pilih menu: ",
         "invalid_choice": "Pilihan menu tidak valid.",
@@ -61,6 +70,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "new_status": "Status Baru (APPROVED / HOLD_QTY_MISMATCH / HOLD_PRICE_VARIANCE / REJECTED_OVERBILLED): ",
         "override_reason": "Alasan Override: ",
         "override_done": "Status {invoice_number} diubah menjadi {status}",
+        "m10_action": "Aksi (1=Tambah PO Line, 2=Tambah INV Line & Evaluasi, 3=Request/Decide Approval, 4=Export Risk & History CSV): ",
         "err_prefix": "Error: {msg}",
         "lang_switched": "Bahasa diubah menjadi: {lang}",
     },
@@ -76,6 +86,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "menu_7": "7. Switch Language (ID / EN)",
         "menu_8": "8. Record Credit Memo / Return",
         "menu_9": "9. Override Audit Status & View History/Risk",
+        "menu_10": "10. Multi-Line, Approval Workflow & Report Export",
         "menu_0": "0. Exit",
         "choose": "Select option: ",
         "invalid_choice": "Invalid menu option.",
@@ -106,6 +117,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "new_status": "New Status (APPROVED / HOLD_QTY_MISMATCH / HOLD_PRICE_VARIANCE / REJECTED_OVERBILLED): ",
         "override_reason": "Override Reason: ",
         "override_done": "Updated {invoice_number} status to {status}",
+        "m10_action": "Action (1=Add PO Line, 2=Add INV Line & Evaluate, 3=Request/Decide Approval, 4=Export Risk & History CSV): ",
         "err_prefix": "Error: {msg}",
         "lang_switched": "Language switched to: {lang}",
     },
@@ -160,6 +172,7 @@ def run_cli(
         print(_t(current_lang, "menu_7"))
         print(_t(current_lang, "menu_8"))
         print(_t(current_lang, "menu_9"))
+        print(_t(current_lang, "menu_10"))
         print(_t(current_lang, "menu_0"))
 
         choice = input(_t(current_lang, "choose")).strip()
@@ -284,6 +297,49 @@ def run_cli(
                             f"{rk['vendor_name']} | Avg Risk: {rk['avg_risk_score']:.2f} "
                             f"({rk['risk_tier']}) | Approved: {rk['approved_count']}/{rk['total_invoices']}"
                         )
+                else:
+                    print(_t(current_lang, "invalid_choice"))
+
+            elif choice == "10":
+                sub = input(_t(current_lang, "m10_action")).strip()
+                if sub == "1":
+                    po_num = input(_t(current_lang, "po_num")).strip()
+                    line_no = _prompt_int("Line No: ")
+                    item_code = input(_t(current_lang, "item")).strip()
+                    ordered_qty = _prompt_int(_t(current_lang, "qty"))
+                    unit_price = _prompt_float(_t(current_lang, "price"))
+                    line = add_po_line_item(po_num, line_no, item_code, ordered_qty, unit_price, db_path=db_path)
+                    print(f"PO line saved: {line['po_number']} line #{line['line_no']}")
+                elif sub == "2":
+                    inv_num = input(_t(current_lang, "inv_num")).strip()
+                    line_no = _prompt_int("Line No: ")
+                    item_code = input(_t(current_lang, "item")).strip()
+                    billed_qty = _prompt_int(_t(current_lang, "inv_qty"))
+                    billed_price = _prompt_float(_t(current_lang, "inv_price"))
+                    add_invoice_line_item(inv_num, line_no, item_code, billed_qty, billed_price, db_path=db_path)
+                    ev = evaluate_invoice_lines(inv_num, price_tolerance_pct=price_tolerance_pct, db_path=db_path)
+                    print(f"Lines evaluated [{inv_num}] -> {ev['overall_status']} | Gross Base: {ev['gross_amount_base']}")
+                elif sub == "3":
+                    mode = input("Sub (req / decide / list): ").strip().lower()
+                    if mode == "req":
+                        inv_num = input(_t(current_lang, "inv_num")).strip()
+                        rsn = input("Reason: ").strip()
+                        req = request_approval(inv_num, rsn, db_path=db_path)
+                        print(f"Approval requested #{req['id']} ({req['status']})")
+                    elif mode == "decide":
+                        aid = _prompt_int("Approval ID: ")
+                        dec = input("Decision (APPROVED / REJECTED): ").strip().upper()
+                        by = input("Decided by [approver]: ").strip() or "approver"
+                        notes = input("Notes: ").strip()
+                        res_dec = decide_approval(aid, dec, decided_by=by, decision_notes=notes, db_path=db_path)
+                        print(f"Approval #{res_dec['id']} -> {res_dec['status']}")
+                    else:
+                        for item in list_approval_requests(db_path=db_path):
+                            print(f"#{item['id']} | {item['invoice_number']} | Risk: {item['risk_score']} | {item['status']}")
+                elif sub == "4":
+                    r_path = export_vendor_risk_report_csv(Path("reports/vendor_risks.csv"), db_path=db_path)
+                    h_path = export_audit_trail_csv(Path("reports/audit_history.csv"), db_path=db_path)
+                    print(f"Exported: {r_path} & {h_path}")
                 else:
                     print(_t(current_lang, "invalid_choice"))
 

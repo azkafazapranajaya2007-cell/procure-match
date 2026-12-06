@@ -20,6 +20,18 @@ CREATE TABLE IF NOT EXISTS purchase_orders (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS po_line_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    po_number TEXT NOT NULL,
+    line_no INTEGER NOT NULL CHECK (line_no > 0),
+    item_code TEXT NOT NULL,
+    ordered_qty INTEGER NOT NULL CHECK (ordered_qty > 0),
+    unit_price REAL NOT NULL CHECK (unit_price >= 0),
+    tax_rate_pct REAL,
+    UNIQUE(po_number, line_no),
+    FOREIGN KEY (po_number) REFERENCES purchase_orders(po_number)
+);
+
 CREATE TABLE IF NOT EXISTS goods_receipts (
     gr_number TEXT PRIMARY KEY,
     po_number TEXT NOT NULL,
@@ -35,6 +47,19 @@ CREATE TABLE IF NOT EXISTS vendor_invoices (
     billed_qty INTEGER NOT NULL CHECK (billed_qty > 0),
     billed_unit_price REAL NOT NULL CHECK (billed_unit_price >= 0),
     invoice_date TEXT NOT NULL,
+    FOREIGN KEY (po_number) REFERENCES purchase_orders(po_number)
+);
+
+CREATE TABLE IF NOT EXISTS invoice_line_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    invoice_number TEXT NOT NULL,
+    po_number TEXT NOT NULL,
+    line_no INTEGER NOT NULL CHECK (line_no > 0),
+    item_code TEXT NOT NULL,
+    billed_qty INTEGER NOT NULL CHECK (billed_qty > 0),
+    billed_unit_price REAL NOT NULL CHECK (billed_unit_price >= 0),
+    UNIQUE(invoice_number, line_no),
+    FOREIGN KEY (invoice_number) REFERENCES vendor_invoices(invoice_number),
     FOREIGN KEY (po_number) REFERENCES purchase_orders(po_number)
 );
 
@@ -60,6 +85,22 @@ CREATE TABLE IF NOT EXISTS tolerance_rules (
     priority INTEGER NOT NULL DEFAULT 100
 );
 
+CREATE TABLE IF NOT EXISTS approval_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    invoice_number TEXT NOT NULL,
+    po_number TEXT NOT NULL,
+    vendor_name TEXT NOT NULL,
+    risk_score REAL NOT NULL DEFAULT 0.0,
+    status TEXT NOT NULL DEFAULT 'PENDING_APPROVAL',
+    requested_reason TEXT NOT NULL,
+    decision_notes TEXT NOT NULL DEFAULT '',
+    decided_by TEXT,
+    requested_at TEXT NOT NULL,
+    decided_at TEXT,
+    FOREIGN KEY (invoice_number) REFERENCES vendor_invoices(invoice_number),
+    FOREIGN KEY (po_number) REFERENCES purchase_orders(po_number)
+);
+
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     invoice_number TEXT NOT NULL,
@@ -70,6 +111,8 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
     delivery_status TEXT NOT NULL,
     http_status INTEGER,
     response_body TEXT,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    max_retries INTEGER NOT NULL DEFAULT 3,
     delivered_at TEXT NOT NULL,
     FOREIGN KEY (invoice_number) REFERENCES vendor_invoices(invoice_number),
     FOREIGN KEY (po_number) REFERENCES purchase_orders(po_number)
@@ -118,10 +161,13 @@ CREATE TABLE IF NOT EXISTS audit_history (
     FOREIGN KEY (po_number) REFERENCES purchase_orders(po_number)
 );
 
+CREATE INDEX IF NOT EXISTS idx_po_lines_po ON po_line_items(po_number);
+CREATE INDEX IF NOT EXISTS idx_inv_lines_inv ON invoice_line_items(invoice_number);
 CREATE INDEX IF NOT EXISTS idx_gr_po_number ON goods_receipts(po_number);
 CREATE INDEX IF NOT EXISTS idx_inv_po_number ON vendor_invoices(po_number);
 CREATE INDEX IF NOT EXISTS idx_memo_po_number ON credit_memos(po_number);
 CREATE INDEX IF NOT EXISTS idx_tol_priority ON tolerance_rules(priority ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_approval_inv ON approval_requests(invoice_number);
 CREATE INDEX IF NOT EXISTS idx_webhook_inv ON webhook_deliveries(invoice_number);
 CREATE INDEX IF NOT EXISTS idx_audit_status ON audit_results(status);
 CREATE INDEX IF NOT EXISTS idx_audit_vendor ON audit_results(vendor_name);
@@ -142,6 +188,19 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
     if "fx_rate_to_base" not in po_cols:
         conn.execute(
             "ALTER TABLE purchase_orders ADD COLUMN fx_rate_to_base REAL NOT NULL DEFAULT 1.0"
+        )
+
+    wh_cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(webhook_deliveries)").fetchall()
+    }
+    if "retry_count" not in wh_cols:
+        conn.execute(
+            "ALTER TABLE webhook_deliveries ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"
+        )
+    if "max_retries" not in wh_cols:
+        conn.execute(
+            "ALTER TABLE webhook_deliveries ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 3"
         )
 
     audit_cols = {
