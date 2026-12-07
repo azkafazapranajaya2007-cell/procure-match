@@ -26,6 +26,7 @@ from matching_engine import (
     export_vendor_risk_report_csv,
     find_duplicate_invoices,
     get_audit_history,
+    get_spend_analytics,
     get_vendor_risk_scores,
     get_vendor_summary,
     import_records_csv,
@@ -117,6 +118,7 @@ def seed_demo_data(
             ("PO-ERP-RET", "PT Baja Presisi", "STL-200", 50, 40000.0, "IDR", 11.0, 1.0),
             ("PO-ERP-OVER", "CV Mandiri Logistik", "LOG-300", 30, 50000.0, "IDR", 11.0, 1.0),
             ("PO-ERP-LINE", "PT Multi Komponen", "COMP-MIX", 15, 25000.0, "IDR", 11.0, 1.0),
+            ("PO-PARTIAL-1", "PT Sentosa Karya", "PART-100", 40, 30000.0, "IDR", 11.0, 1.0),
         ]
         for args in erp_pos:
             try:
@@ -129,6 +131,8 @@ def seed_demo_data(
             ("GR-ERP-RET", "PO-ERP-RET", 50),
             ("GR-ERP-OVER", "PO-ERP-OVER", 30),
             ("GR-ERP-LINE", "PO-ERP-LINE", 15),
+            ("GR-PART-1", "PO-PARTIAL-1", 15),
+            ("GR-PART-2", "PO-PARTIAL-1", 25),
         ]:
             try:
                 record_goods_receipt(*gr_args, db_path=db_path)
@@ -152,6 +156,7 @@ def seed_demo_data(
             ("INV-ERP-RET", "PO-ERP-RET", "PT Baja Presisi", 50, 40000.0),
             ("INV-ERP-OVER", "PO-ERP-OVER", "CV Mandiri Logistik", 36, 50000.0),
             ("INV-ERP-LINE", "PO-ERP-LINE", "PT Multi Komponen", 15, 25000.0),
+            ("INV-PART-FULL", "PO-PARTIAL-1", "PT Sentosa Karya", 40, 30000.0),
         ]:
             try:
                 record_vendor_invoice(*inv_args, db_path=db_path)
@@ -391,7 +396,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       white-space: nowrap;
     }
     td.nowrap { white-space: nowrap; }
-    td.reason-col { min-width: 240px; max-width: 380px; white-space: normal; color: #cfd5dc; }
+    td.reason-col { min-width: 200px; max-width: 340px; white-space: normal; color: #cfd5dc; }
     tbody tr:last-child td { border-bottom: none; }
     tbody tr:hover td { background: rgba(255, 255, 255, 0.02); }
 
@@ -442,7 +447,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <h1>procure-match</h1>
             <span class="chain-pill">PO &rarr; GR &rarr; INVOICE</span>
           </div>
-          <p class="topbar-sub">3-way procurement reconciliation &amp; discrepancy audit console</p>
+          <p class="topbar-sub">3-way procurement reconciliation, spend analytics &amp; discrepancy audit console</p>
         </div>
         <span id="hostBadge" class="host-tag">LOCALHOST</span>
       </div>
@@ -453,7 +458,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <span>Tol (±%)</span>
             <input id="tolInput" type="number" step="0.1" min="0" value="0.0" />
           </label>
-          <button class="primary" onclick="runMatchAll()">Run All Match</button>
+          <input id="periodInput" type="text" placeholder="Period (e.g. 2026-12)" style="width:155px;" />
+          <button class="primary" onclick="runMatchAll()">Run Batch Match</button>
         </div>
 
         <div class="cmd-group">
@@ -522,7 +528,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <span class="step-code">STEP 02</span>
         </div>
         <div class="fields">
-          <input name="gr_number" placeholder="GR Number (e.g. GR-301)" required />
+          <input name="gr_number" placeholder="GR Number (e.g. GR-1 / GR-2)" required />
           <input name="po_number" placeholder="PO Number (e.g. PO-301)" required />
           <input name="received_qty" type="number" min="0" placeholder="Received Qty" required />
         </div>
@@ -605,7 +611,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="panel">
-        <div class="panel-head"><h2>Approval Workflow &amp; Webhook</h2></div>
+        <div class="panel-head"><h2>Approval Queue &amp; Webhook</h2></div>
         <form class="inline-form" onsubmit="submitApprovalRequest(event)">
           <input name="invoice_number" placeholder="Invoice #" required />
           <input name="reason" placeholder="Approval reason" required />
@@ -623,6 +629,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <tr>
                 <th>#</th>
                 <th>Invoice</th>
+                <th>Risk</th>
+                <th>Gross Base</th>
                 <th>Reason</th>
                 <th>Status</th>
                 <th>Action</th>
@@ -636,7 +644,41 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     <section class="ops-grid">
       <div class="panel">
-        <div class="panel-head"><h2>Tolerance Rules (Item / Currency)</h2></div>
+        <div class="panel-head"><h2>Spend Analytics (Currency &amp; Period)</h2></div>
+        <div class="sub-label">By Currency</div>
+        <div class="table-wrap table-scroll-y">
+          <table>
+            <thead>
+              <tr>
+                <th>Curr</th>
+                <th>Inv</th>
+                <th>Doc Amt</th>
+                <th>Gross Base</th>
+                <th>At Risk</th>
+              </tr>
+            </thead>
+            <tbody id="spendCurrBody"></tbody>
+          </table>
+        </div>
+        <div class="sub-label">By Period (YYYY-MM)</div>
+        <div class="table-wrap table-scroll-y">
+          <table>
+            <thead>
+              <tr>
+                <th>Period</th>
+                <th>Inv</th>
+                <th>OK</th>
+                <th>Exc</th>
+                <th>Gross Base</th>
+              </tr>
+            </thead>
+            <tbody id="spendPeriodBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>Tolerance Rules &amp; Multi-Line</h2></div>
         <form class="inline-form" onsubmit="submitToleranceRule(event)">
           <input name="rule_name" placeholder="Rule Name" required />
           <input name="item_code" placeholder="Item (optional)" />
@@ -658,10 +700,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <tbody id="rulesBody"></tbody>
           </table>
         </div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-head"><h2>Multi-Line Items &amp; Evaluate</h2></div>
         <form class="inline-form" onsubmit="submitInvoiceLine(event)">
           <input name="invoice_number" placeholder="Invoice #" required />
           <input name="line_no" type="number" min="1" placeholder="Line #" required />
@@ -966,11 +1004,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     async function runMatchAll() {
       try {
         const tol = Number(document.getElementById("tolInput").value || 0);
+        const periodPrefix = (document.getElementById("periodInput").value || "").trim() || null;
         const res = await api("/api/match", {
           method: "POST",
-          body: JSON.stringify({ all: true, price_tolerance_pct: tol })
+          body: JSON.stringify({ all: true, price_tolerance_pct: tol, period_prefix: periodPrefix })
         });
-        showBanner("Matched " + res.count + " invoice(s) at +/-" + tol + "% tolerance.");
+        const pLabel = periodPrefix ? ` [period ${periodPrefix}]` : "";
+        showBanner("Batch matched " + res.count + " invoice(s)" + pLabel + " at +/-" + tol + "% tol.");
         await refreshAll();
       } catch (err) { showBanner("Error: " + err.message, true); }
     }
@@ -988,7 +1028,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         : latestAuditRows;
 
       if (!filtered.length) {
-        tbody.innerHTML = `<tr><td colspan="11" class="empty-cell">No matching audit records found. Click "Load Demo" or create a PO, GR, and Invoice to run 3-way matching.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="11" class="empty-cell">No matching audit records found. Click "Load Demo" or "Load ERP Demo" to run 3-way matching.</td></tr>`;
         return;
       }
 
@@ -1024,16 +1064,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
-    async function loadApprovalsAndRules() {
-      const [approvals, rules] = await Promise.all([api("/api/approvals"), api("/api/tolerance-rules")]);
+    async function loadApprovalsRulesAndSpend() {
+      const [approvals, rules, spend] = await Promise.all([
+        api("/api/approvals"),
+        api("/api/tolerance-rules"),
+        api("/api/spend")
+      ]);
+
       const aBody = document.getElementById("approvalBody");
       if (!approvals.length) {
-        aBody.innerHTML = `<tr><td colspan="5" class="empty-cell">No approval requests yet.</td></tr>`;
+        aBody.innerHTML = `<tr><td colspan="7" class="empty-cell">No approval requests yet.</td></tr>`;
       } else {
         aBody.innerHTML = approvals.slice(0, 6).map(a => `
           <tr>
             <td class="mono nowrap">#${a.id}</td>
             <td class="mono nowrap">${a.invoice_number}</td>
+            <td class="mono nowrap">${Number(a.risk_score || 0).toFixed(0)}</td>
+            <td class="mono nowrap">${Number(a.gross_amount_base || 0).toLocaleString()}</td>
             <td class="reason-col">${a.requested_reason}</td>
             <td class="mono nowrap">${a.status}</td>
             <td class="nowrap">
@@ -1060,6 +1107,38 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <td class="mono nowrap">${r.currency || "*"}</td>
             <td class="mono nowrap">±${Number(r.tolerance_pct).toFixed(2)}%</td>
             <td class="mono nowrap">${r.priority}</td>
+          </tr>
+        `).join("");
+      }
+
+      const scBody = document.getElementById("spendCurrBody");
+      const currRows = spend.by_currency || [];
+      if (!currRows.length) {
+        scBody.innerHTML = `<tr><td colspan="5" class="empty-cell">No spend records yet.</td></tr>`;
+      } else {
+        scBody.innerHTML = currRows.map(c => `
+          <tr>
+            <td class="mono nowrap">${c.currency}</td>
+            <td class="mono nowrap">${c.invoice_count}</td>
+            <td class="mono nowrap">${Number(c.total_doc_amount).toLocaleString()}</td>
+            <td class="mono nowrap">${Number(c.total_gross_base).toLocaleString()}</td>
+            <td class="mono nowrap">${Number(c.at_risk_gross_base).toLocaleString()}</td>
+          </tr>
+        `).join("");
+      }
+
+      const spBody = document.getElementById("spendPeriodBody");
+      const periodRows = spend.by_period || [];
+      if (!periodRows.length) {
+        spBody.innerHTML = `<tr><td colspan="5" class="empty-cell">No period spend records yet.</td></tr>`;
+      } else {
+        spBody.innerHTML = periodRows.map(p => `
+          <tr>
+            <td class="mono nowrap">${p.period}</td>
+            <td class="mono nowrap">${p.invoice_count}</td>
+            <td class="mono nowrap">${p.approved_count}</td>
+            <td class="mono nowrap">${p.exception_count}</td>
+            <td class="mono nowrap">${Number(p.total_gross_base).toLocaleString()}</td>
           </tr>
         `).join("");
       }
@@ -1126,8 +1205,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
-    async function refreshAll() {
-      await Promise.all([loadAudit(), loadApprovalsAndRules(), loadVendors(), loadDupesAndHistory()]);
+async function refreshAll() {
+      await Promise.all([
+        loadAudit(),
+        loadApprovalsRulesAndSpend(),
+        loadVendors(),
+        loadDupesAndHistory()
+      ]);
+      showBanner("Dashboard refreshed.");
     }
 
     refreshAll();
@@ -1242,6 +1327,10 @@ def create_handler(db_path: Path, api_key: Optional[str] = None):
 
                 if path == "/api/tolerance-rules":
                     self._send_json(list_tolerance_rules(db_path=self.server_db_path), 200)
+                    return
+
+                if path == "/api/spend":
+                    self._send_json(get_spend_analytics(db_path=self.server_db_path), 200)
                     return
 
                 if path == "/api/vendors":
@@ -1513,6 +1602,11 @@ def create_handler(db_path: Path, api_key: Optional[str] = None):
 
                 elif path == "/api/match":
                     tol = float(data.get("price_tolerance_pct", 0.0))
+                    period_prefix = (
+                        str(data["period_prefix"]).strip()
+                        if data.get("period_prefix")
+                        else None
+                    )
                     threshold = (
                         float(data["auto_approval_risk_threshold"])
                         if data.get("auto_approval_risk_threshold") is not None
@@ -1523,6 +1617,7 @@ def create_handler(db_path: Path, api_key: Optional[str] = None):
                             price_tolerance_pct=tol,
                             signing_secret=data.get("signing_secret"),
                             auto_approval_risk_threshold=threshold,
+                            period_prefix=period_prefix,
                             db_path=self.server_db_path,
                         )
                         payload_out = {"count": len(results), "results": results}

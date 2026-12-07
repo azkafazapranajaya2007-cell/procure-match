@@ -201,12 +201,14 @@ CREATE INDEX IF NOT EXISTS idx_history_invoice ON audit_history(invoice_number);
 """
 
 
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    with closing(conn.execute(f"PRAGMA table_info({table_name})")) as cur:
+        return {str(row["name"]) for row in cur.fetchall()}
+
+
 def _ensure_columns(conn: sqlite3.Connection) -> None:
     """Safely add columns when upgrading an existing SQLite database."""
-    po_cols = {
-        row["name"]
-        for row in conn.execute("PRAGMA table_info(purchase_orders)").fetchall()
-    }
+    po_cols = _table_columns(conn, "purchase_orders")
     if "tax_rate_pct" not in po_cols:
         conn.execute(
             "ALTER TABLE purchase_orders ADD COLUMN tax_rate_pct REAL NOT NULL DEFAULT 0.0"
@@ -216,19 +218,13 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
             "ALTER TABLE purchase_orders ADD COLUMN fx_rate_to_base REAL NOT NULL DEFAULT 1.0"
         )
 
-    memo_cols = {
-        row["name"]
-        for row in conn.execute("PRAGMA table_info(credit_memos)").fetchall()
-    }
+    memo_cols = _table_columns(conn, "credit_memos")
     if "item_code" not in memo_cols:
         conn.execute("ALTER TABLE credit_memos ADD COLUMN item_code TEXT")
     if "line_no" not in memo_cols:
         conn.execute("ALTER TABLE credit_memos ADD COLUMN line_no INTEGER")
 
-    wh_cols = {
-        row["name"]
-        for row in conn.execute("PRAGMA table_info(webhook_deliveries)").fetchall()
-    }
+    wh_cols = _table_columns(conn, "webhook_deliveries")
     if "signature_hmac" not in wh_cols:
         conn.execute("ALTER TABLE webhook_deliveries ADD COLUMN signature_hmac TEXT")
     if "retry_count" not in wh_cols:
@@ -240,10 +236,7 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
             "ALTER TABLE webhook_deliveries ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 3"
         )
 
-    audit_cols = {
-        row["name"]
-        for row in conn.execute("PRAGMA table_info(audit_results)").fetchall()
-    }
+    audit_cols = _table_columns(conn, "audit_results")
     migrations = {
         "currency": "ALTER TABLE audit_results ADD COLUMN currency TEXT NOT NULL DEFAULT 'IDR'",
         "tax_rate_pct": "ALTER TABLE audit_results ADD COLUMN tax_rate_pct REAL NOT NULL DEFAULT 0.0",

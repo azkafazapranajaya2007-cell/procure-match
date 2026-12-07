@@ -1157,13 +1157,28 @@ def match_all_invoices(
     price_tolerance_pct: float = 0.0,
     signing_secret: Optional[str] = None,
     auto_approval_risk_threshold: Optional[float] = None,
+    period_prefix: Optional[str] = None,
     db_path: Path = DEFAULT_DB_PATH,
 ) -> List[Dict[str, Any]]:
+    """Batch-match all invoices, optionally filtered by evaluated_at prefix (e.g., '2026-12')."""
     init_db(db_path)
     with get_connection(db_path) as conn:
-        rows = conn.execute(
-            "SELECT invoice_number FROM vendor_invoices ORDER BY rowid ASC"
-        ).fetchall()
+        if period_prefix and period_prefix.strip():
+            prefix = f"{period_prefix.strip()}%"
+            rows = conn.execute(
+                """
+                SELECT vi.invoice_number
+                FROM vendor_invoices vi
+                LEFT JOIN audit_results ar ON ar.invoice_number = vi.invoice_number
+                WHERE vi.invoice_date LIKE ? OR ar.evaluated_at LIKE ?
+                ORDER BY vi.rowid ASC
+                """,
+                (prefix, prefix),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT invoice_number FROM vendor_invoices ORDER BY rowid ASC"
+            ).fetchall()
 
     results: List[Dict[str, Any]] = []
     for r in rows:
@@ -1363,22 +1378,74 @@ def decide_approval(
 def list_approval_requests(
     status: Optional[str] = None, db_path: Path = DEFAULT_DB_PATH
 ) -> List[Dict[str, Any]]:
+    """Return approval requests enriched with latest audit gross_amount_base and currency."""
     init_db(db_path)
+    base_sql = """
+        SELECT
+            ar.*,
+            COALESCE(latest_aud.gross_amount_base, 0.0) AS gross_amount_base,
+            COALESCE(latest_aud.currency, 'IDR') AS currency,
+            COALESCE(latest_aud.status, 'UNMATCHED') AS audit_status
+        FROM approval_requests ar
+        LEFT JOIN audit_results latest_aud
+            ON latest_aud.id = (
+                SELECT id FROM audit_results
+                WHERE invoice_number = ar.invoice_number
+                ORDER BY id DESC LIMIT 1
+            )
+    """
     with get_connection(db_path) as conn:
         if status and status.strip():
             rows = conn.execute(
-                """
-                SELECT * FROM approval_requests
-                WHERE status = ?
-                ORDER BY id DESC
-                """,
+                f"{base_sql} WHERE ar.status = ? ORDER BY ar.id DESC",
                 (status.strip().upper(),),
             ).fetchall()
         else:
-            rows = conn.execute(
-                "SELECT * FROM approval_requests ORDER BY id DESC"
-            ).fetchall()
+            rows = conn.execute(f"{base_sql} ORDER BY ar.id DESC").fetchall()
     return [dict(r) for r in rows]
+
+
+def get_spend_analytics(db_path: Path = DEFAULT_DB_PATH) -> Dict[str, Any]:
+    """Summarize spend by currency and accounting period (YYYY-MM) from audit_results."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        by_currency = conn.execute(
+            """
+            SELECT
+                COALESCE(currency, 'IDR') AS currency,
+                COUNT(*) AS invoice_count,
+                COALESCE(SUM(billed_qty * billed_unit_price), 0.0) AS total_doc_amount,
+                COALESCE(SUM(net_amount_base), 0.0) AS total_net_base,
+                COALESCE(SUM(tax_amount_base), 0.0) AS total_tax_base,
+                COALESCE(SUM(gross_amount_base), 0.0) AS total_gross_base,
+                COALESCE(SUM(CASE WHEN status = 'APPROVED' THEN gross_amount_base ELSE 0.0 END), 0.0) AS approved_gross_base,
+                COALESCE(SUM(CASE WHEN status != 'APPROVED' THEN gross_amount_base ELSE 0.0 END), 0.0) AS at_risk_gross_base
+            FROM audit_results
+            GROUP BY COALESCE(currency, 'IDR')
+            ORDER BY total_gross_base DESC, currency ASC
+            """
+        ).fetchall()
+
+        by_period = conn.execute(
+            """
+            SELECT
+                SUBSTR(evaluated_at, 1, 7) AS period,
+                COUNT(*) AS invoice_count,
+                COALESCE(SUM(net_amount_base), 0.0) AS total_net_base,
+                COALESCE(SUM(tax_amount_base), 0.0) AS total_tax_base,
+                COALESCE(SUM(gross_amount_base), 0.0) AS total_gross_base,
+                SUM(CASE WHEN status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_count,
+                SUM(CASE WHEN status != 'APPROVED' THEN 1 ELSE 0 END) AS exception_count
+            FROM audit_results
+            GROUP BY SUBSTR(evaluated_at, 1, 7)
+            ORDER BY period DESC
+            """
+        ).fetchall()
+
+    return {
+        "by_currency": [dict(r) for r in by_currency],
+        "by_period": [dict(r) for r in by_period],
+    }
 
 
 def compute_webhook_signature(payload_json: str, secret: str) -> str:

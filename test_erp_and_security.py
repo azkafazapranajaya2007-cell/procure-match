@@ -61,7 +61,7 @@ class TestERPAndSecurity(unittest.TestCase):
     def test_erp_scenario_seed_and_reconciliation(self) -> None:
         info = seed_demo_data(self.db_path, price_tolerance_pct=1.0, mode="erp")
         self.assertEqual(info["mode"], "erp")
-        self.assertEqual(info["matched_count"], 4)
+        self.assertEqual(info["matched_count"], 5)
         self.assertEqual(info["multiline_status"], STATUS_APPROVED)
 
         over = run_three_way_match("INV-ERP-OVER", price_tolerance_pct=1.0, db_path=self.db_path)
