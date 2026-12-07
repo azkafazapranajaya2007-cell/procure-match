@@ -154,8 +154,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <title>procure-match</title>
   <style>
     :root {
-      --bg-main: #111315;
-      --bg-card: #191c20;
+      --bg-main: #101215;
+      --bg-card: #181b20;
+      --bg-subtle: #13161a;
       --pointer: #e5a93c;
       --pointer-ink: #111315;
       --pointer-glow: rgba(229, 169, 60, 0.16);
@@ -163,7 +164,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       --err-glow: rgba(224, 108, 117, 0.14);
       --text: #eceef1;
       --muted: #98a0a8;
-      --line: #292e35;
+      --line: #292e36;
       --control-h: 36px;
     }
 
@@ -173,13 +174,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
       background: var(--bg-main);
       color: var(--text);
-      padding: 22px;
-      font-size: 14px;
+      padding: 24px 28px;
+      font-size: 13.5px;
       line-height: 1.45;
     }
 
     .container {
-      max-width: 1240px;
+      width: 100%;
+      max-width: 1440px;
       margin: 0 auto;
       display: flex;
       flex-direction: column;
@@ -192,13 +194,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border-radius: 10px;
     }
 
-    .topbar { padding: 16px 20px; display: flex; flex-direction: column; gap: 14px; }
+    .topbar { padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
     .topbar-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
     .brand-row { display: flex; align-items: center; gap: 10px; }
     .brand-mark { width: 10px; height: 10px; border-radius: 2px; background: var(--pointer); box-shadow: 0 0 12px var(--pointer); }
     .topbar h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.015em; }
     .chain-pill { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: var(--pointer); background: var(--pointer-glow); border: 1px solid rgba(229, 169, 60, 0.35); padding: 2px 8px; border-radius: 999px; }
-    .host-tag { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: var(--muted); background: var(--bg-main); border: 1px solid var(--line); padding: 3px 9px; border-radius: 6px; }
+    .host-tag { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: var(--muted); background: var(--bg-subtle); border: 1px solid var(--line); padding: 4px 10px; border-radius: 6px; }
     .topbar-sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
 
     .cmd-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding-top: 12px; border-top: 1px solid var(--line); }
@@ -208,7 +210,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       height: var(--control-h);
       display: inline-flex;
       align-items: center;
-      background: var(--bg-main);
+      background: var(--bg-subtle);
       border: 1px solid var(--line);
       border-radius: 7px;
       padding: 0 10px;
@@ -218,7 +220,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     .tol-group input {
-      width: 60px;
+      width: 64px;
       height: 26px;
       background: var(--bg-card);
       border: 1px solid var(--line);
@@ -231,13 +233,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     input, select, button { font-family: inherit; font-size: 13px; border-radius: 7px; }
-    input, select { height: var(--control-h); background: var(--bg-main); color: var(--text); border: 1px solid var(--line); padding: 0 11px; }
+    input, select { height: var(--control-h); background: var(--bg-subtle); color: var(--text); border: 1px solid var(--line); padding: 0 11px; }
     input:focus, select:focus { outline: none; border-color: var(--pointer); box-shadow: 0 0 0 2px var(--pointer-glow); }
 
     button {
       height: var(--control-h);
       padding: 0 12px;
-      background: var(--bg-main);
+      background: var(--bg-subtle);
       color: var(--text);
       border: 1px solid var(--line);
       font-weight: 500;
@@ -251,7 +253,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     button:hover { border-color: var(--pointer); }
     button.primary { background: var(--pointer); color: var(--pointer-ink); border-color: var(--pointer); font-weight: 700; }
-    button.mini-btn { height: 26px; padding: 0 8px; font-size: 11.5px; border-radius: 5px; }
+    button.mini-btn { height: 26px; padding: 0 9px; font-size: 11.5px; border-radius: 5px; }
     a { text-decoration: none; }
 
     .banner {
@@ -268,7 +270,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     .kpi-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
     @media (max-width: 960px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-    .kpi-card { padding: 14px 16px; display: flex; flex-direction: column; justify-content: space-between; min-height: 84px; }
+    .kpi-card { padding: 14px 16px; display: flex; flex-direction: column; justify-content: space-between; min-height: 82px; }
     .kpi-top { display: flex; justify-content: space-between; align-items: center; color: var(--muted); font-size: 12px; }
     .kpi-num { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 22px; font-weight: 700; margin-top: 6px; }
     .kpi-num.accent { color: var(--pointer); }
@@ -283,26 +285,74 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .fields { display: flex; flex-direction: column; gap: 8px; }
     .form-card button[type="submit"] { margin-top: auto; width: 100%; }
 
-    .panel { padding: 16px; }
-    .panel-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
+    .panel { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    .panel-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
     .panel-head h2 { font-size: 14.5px; font-weight: 650; }
     .filter-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 
-    .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-main); }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { padding: 9px 11px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
-    th { color: var(--muted); font-size: 11.5px; font-weight: 600; background: var(--bg-card); }
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--bg-subtle);
+    }
+
+    .table-scroll-y { max-height: 165px; overflow-y: auto; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th {
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      background: var(--bg-card);
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      white-space: nowrap;
+    }
+    td.nowrap { white-space: nowrap; }
+    td.reason-col { min-width: 240px; max-width: 380px; white-space: normal; color: #cfd5dc; }
     tbody tr:last-child td { border-bottom: none; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
-    .status-chip { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 5px; border: 1px solid var(--line); background: var(--bg-card); }
+    tbody tr:hover td { background: rgba(255, 255, 255, 0.02); }
+
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .status-chip {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 5px;
+      border: 1px solid var(--line);
+      background: var(--bg-card);
+      display: inline-block;
+      white-space: nowrap;
+    }
     .status-chip.APPROVED { color: var(--pointer); border-color: rgba(229, 169, 60, 0.5); background: var(--pointer-glow); }
-    .empty-cell { text-align: center !important; color: var(--muted); padding: 20px 12px !important; white-space: normal !important; }
-    .bottom-grid { display: grid; grid-template-columns: 1fr 1.35fr; gap: 12px; }
-    @media (max-width: 960px) { .bottom-grid { grid-template-columns: 1fr; } }
+    .empty-cell { text-align: center !important; color: var(--muted); padding: 18px 12px !important; }
+
     .ops-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
     @media (max-width: 960px) { .ops-grid { grid-template-columns: 1fr; } }
-    .inline-form { display: flex; flex-wrap: wrap; gap: 8px; }
-    .inline-form input, .inline-form select { flex: 1 1 140px; }
+
+    .bottom-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+      gap: 12px;
+      align-items: stretch;
+    }
+    @media (max-width: 1080px) { .bottom-grid { grid-template-columns: 1fr; } }
+    .bottom-grid > .panel { height: 100%; }
+    .bottom-grid > .panel > .table-wrap:last-child {
+      flex: 1;
+      max-height: 290px;
+      overflow-y: auto;
+    }
+
+    .inline-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 8px; align-items: center; }
+    .sub-label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
   </style>
 </head>
 <body>
@@ -456,7 +506,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <section class="ops-grid">
       <div class="panel">
         <div class="panel-head"><h2>Credit Memo &amp; Override</h2></div>
-        <form class="inline-form" onsubmit="submitCreditMemo(event)" style="margin-bottom:10px;">
+        <form class="inline-form" onsubmit="submitCreditMemo(event)">
           <input name="memo_number" placeholder="Memo # (CM-1)" required />
           <input name="po_number" placeholder="PO #" required />
           <input name="returned_qty" type="number" min="1" placeholder="Return Qty" required />
@@ -478,7 +528,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       <div class="panel">
         <div class="panel-head"><h2>Approval Workflow &amp; Webhook</h2></div>
-        <form class="inline-form" onsubmit="submitApprovalRequest(event)" style="margin-bottom:10px;">
+        <form class="inline-form" onsubmit="submitApprovalRequest(event)">
           <input name="invoice_number" placeholder="Invoice #" required />
           <input name="reason" placeholder="Approval reason" required />
           <button type="submit">Request Approval</button>
@@ -515,7 +565,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       <div class="panel">
         <div class="panel-head"><h2>Duplicate Invoices &amp; Audit Trail</h2></div>
-        <div class="table-wrap" style="margin-bottom:10px;">
+        <div class="sub-label">Duplicate Groups</div>
+        <div class="table-wrap">
           <table>
             <thead>
               <tr>
@@ -530,7 +581,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <tbody id="dupeBody"></tbody>
           </table>
         </div>
-        <div class="table-wrap">
+        <div class="sub-label">Recent Audit Trail</div>
+        <div class="table-wrap table-scroll-y">
           <table>
             <thead>
               <tr>
@@ -756,17 +808,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       tbody.innerHTML = filtered.map(r => `
         <tr>
-          <td class="mono">${r.id}</td>
-          <td class="mono">${r.invoice_number}</td>
-          <td class="mono">${r.po_number}</td>
-          <td>${r.vendor_name}</td>
-          <td class="mono">${r.ordered_qty}/${r.received_qty}/${r.billed_qty}</td>
-          <td class="mono">${r.po_unit_price}/${r.billed_unit_price}</td>
-          <td class="mono">${Number(r.price_variance_pct).toFixed(2)}%</td>
-          <td class="mono">${Number(r.risk_score || 0).toFixed(0)}</td>
-          <td><span class="status-chip ${r.status}">${r.status}</span></td>
-          <td>${r.reason}</td>
-          <td><button type="button" class="mini-btn" onclick="rematchSingle('${String(r.invoice_number).replace(/'/g, "\\'")}')">Re-Match</button></td>
+          <td class="mono nowrap">${r.id}</td>
+          <td class="mono nowrap">${r.invoice_number}</td>
+          <td class="mono nowrap">${r.po_number}</td>
+          <td class="nowrap">${r.vendor_name}</td>
+          <td class="mono nowrap">${r.ordered_qty}/${r.received_qty}/${r.billed_qty}</td>
+          <td class="mono nowrap">${r.po_unit_price}/${r.billed_unit_price}</td>
+          <td class="mono nowrap">${Number(r.price_variance_pct).toFixed(2)}%</td>
+          <td class="mono nowrap">${Number(r.risk_score || 0).toFixed(0)}</td>
+          <td class="nowrap"><span class="status-chip ${r.status}">${r.status}</span></td>
+          <td class="reason-col">${r.reason}</td>
+          <td class="nowrap"><button type="button" class="mini-btn" onclick="rematchSingle('${String(r.invoice_number).replace(/'/g, "\\'")}')">Re-Match</button></td>
         </tr>
       `).join("");
     }
@@ -800,13 +852,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const rk = riskMap[v.vendor_name] || { avg_risk_score: 0, risk_tier: "LOW" };
           return `
             <tr>
-              <td>${v.vendor_name}</td>
-              <td class="mono">${v.total_invoices}</td>
-              <td class="mono">${v.approved_count}</td>
-              <td class="mono">${Number(v.hold_qty_count) + Number(v.hold_price_count)}</td>
-              <td class="mono">${v.rejected_count}</td>
-              <td class="mono">${Number(rk.avg_risk_score).toFixed(0)} (${rk.risk_tier})</td>
-              <td class="mono">${Number(v.total_billed_amount).toLocaleString()}</td>
+              <td class="nowrap">${v.vendor_name}</td>
+              <td class="mono nowrap">${v.total_invoices}</td>
+              <td class="mono nowrap">${v.approved_count}</td>
+              <td class="mono nowrap">${Number(v.hold_qty_count) + Number(v.hold_price_count)}</td>
+              <td class="mono nowrap">${v.rejected_count}</td>
+              <td class="mono nowrap">${Number(rk.avg_risk_score).toFixed(0)} (${rk.risk_tier})</td>
+              <td class="mono nowrap">${Number(v.total_billed_amount).toLocaleString()}</td>
             </tr>
           `;
         }).join("");
@@ -822,12 +874,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       } else {
         tbody.innerHTML = dupes.map(d => `
           <tr>
-            <td class="mono">${d.po_number}</td>
-            <td>${d.vendor_name}</td>
-            <td class="mono">${d.billed_qty}</td>
-            <td class="mono">${d.billed_unit_price}</td>
-            <td class="mono">${d.duplicate_count}</td>
-            <td class="mono">${d.invoice_numbers}</td>
+            <td class="mono nowrap">${d.po_number}</td>
+            <td class="nowrap">${d.vendor_name}</td>
+            <td class="mono nowrap">${d.billed_qty}</td>
+            <td class="mono nowrap">${d.billed_unit_price}</td>
+            <td class="mono nowrap">${d.duplicate_count}</td>
+            <td class="mono nowrap">${d.invoice_numbers}</td>
           </tr>
         `).join("");
       }
@@ -836,12 +888,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (!history.length) {
         hBody.innerHTML = `<tr><td colspan="4" class="empty-cell">No audit history entries yet.</td></tr>`;
       } else {
-        hBody.innerHTML = history.slice(0, 8).map(h => `
+        hBody.innerHTML = history.slice(0, 6).map(h => `
           <tr>
-            <td class="mono">${h.invoice_number}</td>
-            <td class="mono">${h.previous_status || "NEW"} &rarr; ${h.new_status}</td>
-            <td class="mono">${h.actor}</td>
-            <td>${h.reason}</td>
+            <td class="mono nowrap">${h.invoice_number}</td>
+            <td class="mono nowrap">${h.previous_status || "NEW"} &rarr; ${h.new_status}</td>
+            <td class="mono nowrap">${h.actor}</td>
+            <td class="reason-col">${h.reason}</td>
           </tr>
         `).join("");
       }
