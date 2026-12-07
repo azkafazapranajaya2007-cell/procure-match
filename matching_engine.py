@@ -1,3 +1,4 @@
+from contextlib import closing
 import csv
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -159,7 +160,7 @@ def add_tolerance_rule(
         else None
     )
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         with conn:
             cur = conn.execute(
                 """
@@ -186,7 +187,7 @@ def add_tolerance_rule(
 
 def list_tolerance_rules(db_path: Path = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
     init_db(db_path)
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         rows = conn.execute(
             "SELECT * FROM tolerance_rules ORDER BY priority ASC, id ASC"
         ).fetchall()
@@ -213,7 +214,7 @@ def resolve_tolerance_pct(
         else None
     )
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         rules = conn.execute(
             "SELECT * FROM tolerance_rules ORDER BY priority ASC, id ASC"
         ).fetchall()
@@ -287,7 +288,7 @@ def create_purchase_order(
     curr = str(currency).strip().upper() or "IDR"
     created_at = _now_iso()
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         with conn:
             conn.execute(
                 """
@@ -332,7 +333,7 @@ def add_po_line_item(
     if not po_num or l_no <= 0 or not item or qty <= 0 or price < 0:
         raise ValueError("Invalid PO line item fields.")
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         po_row = conn.execute(
             "SELECT po_number, tax_rate_pct FROM purchase_orders WHERE po_number = ?",
             (po_num,),
@@ -377,7 +378,7 @@ def record_goods_receipt(
         raise ValueError("received_qty cannot be negative.")
     ts = str(received_at).strip() if received_at else _now_iso()
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         po_exists = conn.execute(
             "SELECT 1 FROM purchase_orders WHERE po_number = ?", (po_num,)
         ).fetchone()
@@ -414,7 +415,7 @@ def add_gr_line_item(
     if not gr_num or l_no <= 0 or not item or qty < 0:
         raise ValueError("Invalid GR line item fields.")
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         gr_row = conn.execute(
             "SELECT gr_number, po_number FROM goods_receipts WHERE gr_number = ?",
             (gr_num,),
@@ -468,7 +469,7 @@ def record_credit_memo(
     l_no_clean = int(line_no) if line_no is not None else None
     ts = str(created_at).strip() if created_at else _now_iso()
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         po_exists = conn.execute(
             "SELECT 1 FROM purchase_orders WHERE po_number = ?", (po_num,)
         ).fetchone()
@@ -522,7 +523,7 @@ def record_vendor_invoice(
         raise ValueError("billed_unit_price cannot be negative.")
     inv_dt = str(invoice_date).strip() if invoice_date else _now_iso()
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         po_exists = conn.execute(
             "SELECT 1 FROM purchase_orders WHERE po_number = ?", (po_num,)
         ).fetchone()
@@ -562,7 +563,7 @@ def add_invoice_line_item(
     if not inv_num or l_no <= 0 or not item or qty <= 0 or price < 0:
         raise ValueError("Invalid invoice line item fields.")
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         inv_row = conn.execute(
             "SELECT invoice_number, po_number FROM vendor_invoices WHERE invoice_number = ?",
             (inv_num,),
@@ -610,7 +611,7 @@ def get_audit_history(
     invoice_number: Optional[str] = None, db_path: Path = DEFAULT_DB_PATH
 ) -> List[Dict[str, Any]]:
     init_db(db_path)
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         if invoice_number and invoice_number.strip():
             rows = conn.execute(
                 """
@@ -629,7 +630,7 @@ def get_audit_history(
 
 def find_duplicate_invoices(db_path: Path = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
     init_db(db_path)
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         rows = conn.execute(
             """
             SELECT
@@ -653,7 +654,7 @@ def detect_invoice_anomalies(
 ) -> Dict[str, Any]:
     init_db(db_path)
     inv_num = str(invoice_number).strip()
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         inv = conn.execute(
             "SELECT * FROM vendor_invoices WHERE invoice_number = ?", (inv_num,)
         ).fetchone()
@@ -750,7 +751,7 @@ def evaluate_invoice_lines(
     if base_tol < 0:
         raise ValueError("price_tolerance_pct cannot be negative.")
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         inv = conn.execute(
             "SELECT * FROM vendor_invoices WHERE invoice_number = ?", (inv_num,)
         ).fetchone()
@@ -931,7 +932,7 @@ def run_three_way_match(
     if base_tol < 0:
         raise ValueError("price_tolerance_pct cannot be negative.")
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         inv_row = conn.execute(
             "SELECT * FROM vendor_invoices WHERE invoice_number = ?", (inv_num,)
         ).fetchone()
@@ -1038,7 +1039,7 @@ def run_three_way_match(
     evaluated_at = _now_iso()
     prev_status_str = str(prev_audit["status"]) if prev_audit else None
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         with conn:
             existing = conn.execute(
                 "SELECT id FROM audit_results WHERE invoice_number = ? ORDER BY id DESC LIMIT 1",
@@ -1162,7 +1163,7 @@ def match_all_invoices(
 ) -> List[Dict[str, Any]]:
     """Batch-match all invoices, optionally filtered by evaluated_at prefix (e.g., '2026-12')."""
     init_db(db_path)
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         if period_prefix and period_prefix.strip():
             prefix = f"{period_prefix.strip()}%"
             rows = conn.execute(
@@ -1213,7 +1214,7 @@ def override_audit_status(
         raise ValueError("override_reason is required for manual status override.")
 
     changed_at = _now_iso()
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         existing = conn.execute(
             "SELECT * FROM audit_results WHERE invoice_number = ? ORDER BY id DESC LIMIT 1",
             (inv_num,),
@@ -1271,7 +1272,7 @@ def request_approval(
         raise ValueError("invoice_number and reason are required.")
     now = _now_iso()
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         inv = conn.execute(
             "SELECT invoice_number, po_number, vendor_name FROM vendor_invoices WHERE invoice_number = ?",
             (inv_num,),
@@ -1324,7 +1325,7 @@ def decide_approval(
     notes = str(decision_notes).strip()
     now = _now_iso()
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         req = conn.execute(
             "SELECT * FROM approval_requests WHERE id = ?", (req_id,)
         ).fetchone()
@@ -1394,7 +1395,7 @@ def list_approval_requests(
                 ORDER BY id DESC LIMIT 1
             )
     """
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         if status and status.strip():
             rows = conn.execute(
                 f"{base_sql} WHERE ar.status = ? ORDER BY ar.id DESC",
@@ -1408,7 +1409,7 @@ def list_approval_requests(
 def get_spend_analytics(db_path: Path = DEFAULT_DB_PATH) -> Dict[str, Any]:
     """Summarize spend by currency and accounting period (YYYY-MM) from audit_results."""
     init_db(db_path)
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         by_currency = conn.execute(
             """
             SELECT
@@ -1469,7 +1470,7 @@ def dispatch_webhook_event(
     clean_url = validate_webhook_url(webhook_url)
     now = _now_iso()
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         aud = conn.execute(
             "SELECT * FROM audit_results WHERE invoice_number = ? ORDER BY id DESC LIMIT 1",
             (inv_num,),
@@ -1518,7 +1519,7 @@ def dispatch_webhook_event(
             delivery_status = "FAILED"
             response_body = str(exc)
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         with conn:
             cur = conn.execute(
                 """
@@ -1558,7 +1559,7 @@ def retry_webhook_event(
     d_id = int(delivery_id)
     now = _now_iso()
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         row = conn.execute(
             "SELECT * FROM webhook_deliveries WHERE id = ?", (d_id,)
         ).fetchone()
@@ -1634,7 +1635,7 @@ def list_audit_results(
     status: Optional[str] = None, db_path: Path = DEFAULT_DB_PATH
 ) -> List[Dict[str, Any]]:
     init_db(db_path)
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         if status and status.strip():
             st = status.strip().upper()
             if st not in VALID_STATUSES:
@@ -1656,7 +1657,7 @@ def list_audit_results(
 
 def get_vendor_summary(db_path: Path = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
     init_db(db_path)
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         rows = conn.execute(
             """
             SELECT
@@ -1678,7 +1679,7 @@ def get_vendor_summary(db_path: Path = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
 
 def get_vendor_risk_scores(db_path: Path = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
     init_db(db_path)
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         rows = conn.execute(
             """
             SELECT
@@ -1720,7 +1721,7 @@ def export_discrepancies_csv(
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    with get_connection(db_path) as conn:
+    with closing(get_connection(db_path)) as conn:
         rows = conn.execute(
             """
             SELECT
