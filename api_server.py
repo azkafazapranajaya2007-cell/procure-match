@@ -1,6 +1,7 @@
 import argparse
 from contextlib import closing
 from datetime import datetime, timezone
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -635,11 +636,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     <section class="ops-grid">
       <div class="panel">
-        <div class="panel-head"><h2>Tolerance Rules (Vendor / Item)</h2></div>
+        <div class="panel-head"><h2>Tolerance Rules (Item / Currency)</h2></div>
         <form class="inline-form" onsubmit="submitToleranceRule(event)">
           <input name="rule_name" placeholder="Rule Name" required />
-          <input name="vendor_name" placeholder="Vendor (optional)" />
           <input name="item_code" placeholder="Item (optional)" />
+          <input name="currency" placeholder="Curr (optional)" />
           <input name="tolerance_pct" type="number" step="0.1" min="0" placeholder="Tol %" required />
           <button type="submit">Save Rule</button>
         </form>
@@ -648,8 +649,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <thead>
               <tr>
                 <th>Rule</th>
-                <th>Vendor</th>
                 <th>Item</th>
+                <th>Curr</th>
                 <th>Tol %</th>
                 <th>Prio</th>
               </tr>
@@ -1036,7 +1037,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <td class="reason-col">${a.requested_reason}</td>
             <td class="mono nowrap">${a.status}</td>
             <td class="nowrap">
-              ${a.status === "PENDING"
+              ${a.status === "PENDING_APPROVAL"
                 ? `<div class="action-row">
                     <button type="button" class="mini-btn primary" onclick="decideApprovalAction(${a.id}, 'APPROVED')">Approve</button>
                     <button type="button" class="mini-btn" onclick="decideApprovalAction(${a.id}, 'REJECTED')">Reject</button>
@@ -1055,8 +1056,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         rBody.innerHTML = rules.map(r => `
           <tr>
             <td class="nowrap">${r.rule_name}</td>
-            <td class="nowrap">${r.vendor_name || "*"}</td>
             <td class="mono nowrap">${r.item_code || "*"}</td>
+            <td class="mono nowrap">${r.currency || "*"}</td>
             <td class="mono nowrap">±${Number(r.tolerance_pct).toFixed(2)}%</td>
             <td class="mono nowrap">${r.priority}</td>
           </tr>
@@ -1431,8 +1432,14 @@ def create_handler(db_path: Path, api_key: Optional[str] = None):
                     payload_out = add_tolerance_rule(
                         rule_name=str(data["rule_name"]),
                         tolerance_pct=float(data["tolerance_pct"]),
-                        vendor_name=data.get("vendor_name"),
                         item_code=data.get("item_code"),
+                        currency=data.get("currency"),
+                        min_invoice_amount=float(data.get("min_invoice_amount", 0.0)),
+                        max_invoice_amount=(
+                            float(data["max_invoice_amount"])
+                            if data.get("max_invoice_amount") not in (None, "")
+                            else None
+                        ),
                         priority=int(data.get("priority", 100)),
                         db_path=self.server_db_path,
                     )

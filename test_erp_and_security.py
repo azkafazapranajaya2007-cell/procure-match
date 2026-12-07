@@ -26,14 +26,15 @@ class TestERPAndSecurity(unittest.TestCase):
 
     def test_tolerance_rule_resolution_and_match(self) -> None:
         add_tolerance_rule(
-            "Vendor Specific Tol",
+            "Item Specific Tol",
             tolerance_pct=5.0,
-            vendor_name="PT Khusus",
+            item_code="ITM-1",
+            currency="IDR",
             priority=10,
             db_path=self.db_path,
         )
         tol = resolve_tolerance_pct(
-            1.0, vendor_name="PT Khusus", item_code="ITM-1", db_path=self.db_path
+            1.0, item_code="ITM-1", currency="IDR", invoice_amount=10400.0, db_path=self.db_path
         )
         self.assertEqual(tol, 5.0)
 
