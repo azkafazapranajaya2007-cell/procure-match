@@ -1,18 +1,18 @@
 import csv
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import hmac
+import ipaddress
 import json
-import re
-from contextlib import closing
-from datetime import datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
-from urllib import error as url_error
-from urllib import request as url_request
+import sqlite3
+from typing import Any, Dict, List, Optional
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 from db import DEFAULT_DB_PATH, get_connection, init_db
-
 
 STATUS_APPROVED = "APPROVED"
 STATUS_HOLD_QTY_MISMATCH = "HOLD_QTY_MISMATCH"
@@ -26,187 +26,193 @@ VALID_STATUSES = {
     STATUS_REJECTED_OVERBILLED,
 }
 
-APPROVAL_PENDING = "PENDING_APPROVAL"
+APPROVAL_PENDING = "PENDING"
 APPROVAL_APPROVED = "APPROVED"
 APPROVAL_REJECTED = "REJECTED"
 
 
-def _utc_now_iso() -> str:
+def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _to_decimal(value: Union[int, float, str, Decimal]) -> Decimal:
-    return Decimal(str(value))
+def _to_decimal(value: Any, field_name: str) -> Decimal:
+    try:
+        dec = Decimal(str(value).strip())
+    except (InvalidOperation, AttributeError) as exc:
+        raise ValueError(f"Invalid numeric value for '{field_name}': {value}") from exc
+    if dec.is_nan() or dec.is_infinite():
+        raise ValueError(f"Non-finite numeric value for '{field_name}': {value}")
+    return dec
 
 
-def _round_pct(value: Decimal) -> float:
-    return float(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+def _round_2(val: Decimal) -> float:
+    return float(val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
-def _round_money(value: Decimal) -> float:
-    return float(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+def _round_4(val: Decimal) -> float:
+    return float(val.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
 
 
-def _normalize_invoice_stem(invoice_number: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9]", "", invoice_number).upper()
-    return re.sub(r"(?:REV|V|COPY|DUP|R|A|B|C|1|2|3)$", "", cleaned) or cleaned
-
-
-def compute_webhook_signature(payload_json: str, secret: str) -> str:
-    """Compute HMAC-SHA256 hex digest for a webhook payload."""
-    digest = hmac.new(
-        secret.encode("utf-8"),
-        payload_json.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    return f"sha256={digest}"
+def validate_webhook_url(webhook_url: Optional[str]) -> Optional[str]:
+    """Validate external webhook URL and block loopback/private/link-local/metadata hosts."""
+    if webhook_url is None:
+        return None
+    cleaned = str(webhook_url).strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Webhook URL must use http or https scheme.")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("Webhook URL must contain a valid hostname.")
+    if host in {"localhost", "metadata.google.internal"} or host.endswith(".local"):
+        raise ValueError(f"Webhook target host '{host}' is not allowed.")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"Webhook target IP '{host}' is restricted.")
+    except ValueError as exc:
+        if "restricted" in str(exc):
+            raise
+    return cleaned
 
 
 def calculate_price_variance_pct(
-    po_unit_price: Union[int, float, Decimal],
-    billed_unit_price: Union[int, float, Decimal],
+    po_unit_price: float | Decimal, billed_unit_price: float | Decimal
 ) -> float:
-    """Calculate percentage price variance: ((billed - po) / po) * 100."""
-    po_price = _to_decimal(po_unit_price)
-    billed_price = _to_decimal(billed_unit_price)
-
-    if po_price < Decimal("0") or billed_price < Decimal("0"):
-        raise ValueError("Unit prices cannot be negative.")
-
-    if po_price == Decimal("0"):
-        return 0.0 if billed_price == Decimal("0") else 100.0
-
-    diff_pct = ((billed_price - po_price) / po_price) * Decimal("100")
-    return _round_pct(diff_pct)
+    po_price = _to_decimal(po_unit_price, "po_unit_price")
+    inv_price = _to_decimal(billed_unit_price, "billed_unit_price")
+    if po_price < 0:
+        raise ValueError("PO unit price cannot be negative.")
+    if inv_price < 0:
+        raise ValueError("Billed unit price cannot be negative.")
+    if po_price == 0:
+        return 0.0 if inv_price == 0 else 100.0
+    variance_pct = ((inv_price - po_price) / po_price) * Decimal("100")
+    return _round_2(variance_pct)
 
 
 def compute_tax_and_fx_totals(
-    billed_qty: int,
-    billed_unit_price: float,
-    tax_rate_pct: float = 0.0,
-    fx_rate_to_base: float = 1.0,
+    qty: int | float | Decimal,
+    unit_price: float | Decimal,
+    tax_rate_pct: float | Decimal = 0.0,
+    fx_rate_to_base: float | Decimal = 1.0,
 ) -> Dict[str, float]:
-    """Compute net, tax, and gross invoice amounts converted to base currency."""
-    if billed_qty <= 0:
-        raise ValueError("billed_qty must be greater than 0.")
-    if billed_unit_price < 0:
-        raise ValueError("billed_unit_price cannot be negative.")
-    if tax_rate_pct < 0:
-        raise ValueError("tax_rate_pct cannot be negative.")
-    if fx_rate_to_base <= 0:
-        raise ValueError("fx_rate_to_base must be greater than 0.")
+    q = _to_decimal(qty, "qty")
+    p = _to_decimal(unit_price, "unit_price")
+    tax_pct = _to_decimal(tax_rate_pct, "tax_rate_pct")
+    fx = _to_decimal(fx_rate_to_base, "fx_rate_to_base")
+    if q < 0 or p < 0 or tax_pct < 0 or fx <= 0:
+        raise ValueError("Invalid quantity, price, tax rate, or FX rate.")
 
-    qty = _to_decimal(billed_qty)
-    price = _to_decimal(billed_unit_price)
-    tax_rate = _to_decimal(tax_rate_pct) / Decimal("100")
-    fx = _to_decimal(fx_rate_to_base)
-
-    net_local = qty * price
-    tax_local = net_local * tax_rate
-    gross_local = net_local + tax_local
+    net_doc = q * p
+    tax_doc = net_doc * (tax_pct / Decimal("100"))
+    gross_doc = net_doc + tax_doc
 
     return {
-        "net_amount_local": _round_money(net_local),
-        "tax_amount_local": _round_money(tax_local),
-        "gross_amount_local": _round_money(gross_local),
-        "net_amount_base": _round_money(net_local * fx),
-        "tax_amount_base": _round_money(tax_local * fx),
-        "gross_amount_base": _round_money(gross_local * fx),
+        "net_amount_doc": _round_2(net_doc),
+        "tax_amount_doc": _round_2(tax_doc),
+        "gross_amount_doc": _round_2(gross_doc),
+        "net_amount_base": _round_2(net_doc * fx),
+        "tax_amount_base": _round_2(tax_doc * fx),
+        "gross_amount_base": _round_2(gross_doc * fx),
     }
 
 
 def add_tolerance_rule(
     rule_name: str,
     tolerance_pct: float,
+    vendor_name: Optional[str] = None,
     item_code: Optional[str] = None,
-    currency: Optional[str] = None,
-    min_invoice_amount: float = 0.0,
-    max_invoice_amount: Optional[float] = None,
     priority: int = 100,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    db_path: Path = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
-    """Create or replace a tiered price tolerance rule."""
-    if not rule_name or not rule_name.strip():
-        raise ValueError("rule_name is required.")
-    if tolerance_pct < 0:
-        raise ValueError("tolerance_pct cannot be negative.")
-    if min_invoice_amount < 0:
-        raise ValueError("min_invoice_amount cannot be negative.")
-    if max_invoice_amount is not None and max_invoice_amount < min_invoice_amount:
-        raise ValueError("max_invoice_amount cannot be less than min_invoice_amount.")
-
-    clean_name = rule_name.strip()
-    clean_item = item_code.strip() if item_code and item_code.strip() else None
-    clean_curr = currency.strip().upper() if currency and currency.strip() else None
-    min_amt = float(min_invoice_amount)
-    max_amt = float(max_invoice_amount) if max_invoice_amount is not None else None
-    tol_val = float(tolerance_pct)
-    prio_val = int(priority)
-
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
+    name = str(rule_name).strip()
+    if not name:
+        raise ValueError("rule_name is required.")
+    tol = _to_decimal(tolerance_pct, "tolerance_pct")
+    if tol < 0:
+        raise ValueError("tolerance_pct cannot be negative.")
+    prio = int(priority)
+    v_clean = vendor_name.strip() if vendor_name and vendor_name.strip() else None
+    i_clean = item_code.strip() if item_code and item_code.strip() else None
+    created_at = _now_iso()
+
+    with get_connection(db_path) as conn:
         with conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT INTO tolerance_rules (
-                    rule_name, item_code, currency, min_invoice_amount,
-                    max_invoice_amount, tolerance_pct, priority
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(rule_name) DO UPDATE SET
-                    item_code = excluded.item_code,
-                    currency = excluded.currency,
-                    min_invoice_amount = excluded.min_invoice_amount,
-                    max_invoice_amount = excluded.max_invoice_amount,
-                    tolerance_pct = excluded.tolerance_pct,
-                    priority = excluded.priority
+                    rule_name, vendor_name, item_code, tolerance_pct, priority, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (clean_name, clean_item, clean_curr, min_amt, max_amt, tol_val, prio_val),
+                (name, v_clean, i_clean, float(tol), prio, created_at),
             )
-
-    return {
-        "rule_name": clean_name,
-        "item_code": clean_item,
-        "currency": clean_curr,
-        "min_invoice_amount": min_amt,
-        "max_invoice_amount": max_amt,
-        "tolerance_pct": tol_val,
-        "priority": prio_val,
-    }
+            rule_id = cur.lastrowid
+            row = conn.execute(
+                "SELECT * FROM tolerance_rules WHERE id = ?", (rule_id,)
+            ).fetchone()
+    return dict(row)
 
 
-def get_effective_tolerance_pct(
-    item_code: str,
-    currency: str,
-    invoice_amount: float,
-    default_tolerance_pct: float = 0.0,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
-) -> float:
-    """Resolve effective price tolerance (%) from matching tiered rules or fallback."""
-    if default_tolerance_pct < 0:
-        raise ValueError("default_tolerance_pct cannot be negative.")
-
-    clean_item = item_code.strip().lower()
-    clean_curr = currency.strip().upper()
-    amount = float(invoice_amount)
-
+def list_tolerance_rules(db_path: Path = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM tolerance_rules ORDER BY priority ASC, id DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def resolve_tolerance_pct(
+    default_tolerance_pct: float | Decimal,
+    vendor_name: Optional[str] = None,
+    item_code: Optional[str] = None,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> float:
+    """Resolve most specific matching tolerance rule by priority, falling back to default."""
+    init_db(db_path)
+    base_tol = _to_decimal(default_tolerance_pct, "default_tolerance_pct")
+    if base_tol < 0:
+        raise ValueError("tolerance_pct cannot be negative.")
+    v_norm = (vendor_name or "").strip().lower()
+    i_norm = (item_code or "").strip().lower()
+
+    with get_connection(db_path) as conn:
         rules = conn.execute(
             "SELECT * FROM tolerance_rules ORDER BY priority ASC, id ASC"
         ).fetchall()
 
-    for rule in rules:
-        if rule["item_code"] and str(rule["item_code"]).strip().lower() != clean_item:
-            continue
-        if rule["currency"] and str(rule["currency"]).strip().upper() != clean_curr:
-            continue
-        if amount < float(rule["min_invoice_amount"]):
-            continue
-        if rule["max_invoice_amount"] is not None and amount > float(rule["max_invoice_amount"]):
-            continue
-        return float(rule["tolerance_pct"])
+    best_score = -1
+    chosen_tol = base_tol
+    for r in rules:
+        rv = (r["vendor_name"] or "").strip().lower()
+        ri = (r["item_code"] or "").strip().lower()
+        score = 0
+        if rv:
+            if v_norm and rv == v_norm:
+                score += 2
+            else:
+                continue
+        if ri:
+            if i_norm and ri == i_norm:
+                score += 2
+            else:
+                continue
+        if score > best_score:
+            best_score = score
+            chosen_tol = Decimal(str(r["tolerance_pct"]))
 
-    return float(default_tolerance_pct)
+    return _round_2(chosen_tol)
 
 
 def create_purchase_order(
@@ -218,61 +224,43 @@ def create_purchase_order(
     currency: str = "IDR",
     tax_rate_pct: float = 0.0,
     fx_rate_to_base: float = 1.0,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    db_path: Path = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
-    """Insert a new Purchase Order record."""
-    if not po_number or not po_number.strip():
-        raise ValueError("po_number is required.")
-    if not vendor_name or not vendor_name.strip():
-        raise ValueError("vendor_name is required.")
-    if not item_code or not item_code.strip():
-        raise ValueError("item_code is required.")
-    if ordered_qty <= 0:
-        raise ValueError("ordered_qty must be greater than 0.")
-    if unit_price < 0:
-        raise ValueError("unit_price cannot be negative.")
-    if tax_rate_pct < 0:
-        raise ValueError("tax_rate_pct cannot be negative.")
-    if fx_rate_to_base <= 0:
-        raise ValueError("fx_rate_to_base must be greater than 0.")
-
-    created_at = _utc_now_iso()
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
+    po_num = str(po_number).strip()
+    vendor = str(vendor_name).strip()
+    item = str(item_code).strip()
+    if not po_num or not vendor or not item:
+        raise ValueError("po_number, vendor_name, and item_code are required.")
+    qty = int(ordered_qty)
+    if qty <= 0:
+        raise ValueError("ordered_qty must be greater than 0.")
+    price = _to_decimal(unit_price, "unit_price")
+    if price < 0:
+        raise ValueError("unit_price cannot be negative.")
+    tax_pct = _to_decimal(tax_rate_pct, "tax_rate_pct")
+    fx_rate = _to_decimal(fx_rate_to_base, "fx_rate_to_base")
+    if tax_pct < 0 or fx_rate <= 0:
+        raise ValueError("Invalid tax_rate_pct or fx_rate_to_base.")
+
+    curr = str(currency).strip().upper() or "IDR"
+    created_at = _now_iso()
+
+    with get_connection(db_path) as conn:
         with conn:
             conn.execute(
                 """
                 INSERT INTO purchase_orders (
-                    po_number, vendor_name, item_code, ordered_qty,
-                    unit_price, currency, tax_rate_pct, fx_rate_to_base,
-                    status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)
+                    po_number, vendor_name, item_code, ordered_qty, unit_price,
+                    currency, tax_rate_pct, fx_rate_to_base, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (
-                    po_number.strip(),
-                    vendor_name.strip(),
-                    item_code.strip(),
-                    int(ordered_qty),
-                    float(unit_price),
-                    currency.strip().upper(),
-                    float(tax_rate_pct),
-                    float(fx_rate_to_base),
-                    created_at,
-                ),
+                (po_num, vendor, item, qty, float(price), curr, float(tax_pct), float(fx_rate), created_at),
             )
-
-    return {
-        "po_number": po_number.strip(),
-        "vendor_name": vendor_name.strip(),
-        "item_code": item_code.strip(),
-        "ordered_qty": int(ordered_qty),
-        "unit_price": float(unit_price),
-        "currency": currency.strip().upper(),
-        "tax_rate_pct": float(tax_rate_pct),
-        "fx_rate_to_base": float(fx_rate_to_base),
-        "status": "OPEN",
-        "created_at": created_at,
-    }
+            row = conn.execute(
+                "SELECT * FROM purchase_orders WHERE po_number = ?", (po_num,)
+            ).fetchone()
+    return dict(row)
 
 
 def add_po_line_item(
@@ -282,56 +270,43 @@ def add_po_line_item(
     ordered_qty: int,
     unit_price: float,
     tax_rate_pct: Optional[float] = None,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    db_path: Path = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
-    """Add or replace a line item on an existing Purchase Order."""
-    if line_no <= 0:
-        raise ValueError("line_no must be greater than 0.")
-    if not item_code or not item_code.strip():
-        raise ValueError("item_code is required.")
-    if ordered_qty <= 0:
-        raise ValueError("ordered_qty must be greater than 0.")
-    if unit_price < 0:
-        raise ValueError("unit_price cannot be negative.")
-    if tax_rate_pct is not None and tax_rate_pct < 0:
-        raise ValueError("tax_rate_pct cannot be negative.")
-
-    clean_po = po_number.strip()
-    clean_item = item_code.strip()
-    tax_val = float(tax_rate_pct) if tax_rate_pct is not None else None
-
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
+    po_num = str(po_number).strip()
+    l_no = int(line_no)
+    item = str(item_code).strip()
+    qty = int(ordered_qty)
+    price = _to_decimal(unit_price, "unit_price")
+    if not po_num or l_no <= 0 or not item or qty <= 0 or price < 0:
+        raise ValueError("Invalid PO line item fields.")
+
+    with get_connection(db_path) as conn:
         po_row = conn.execute(
-            "SELECT po_number FROM purchase_orders WHERE po_number = ?",
-            (clean_po,),
+            "SELECT po_number, tax_rate_pct FROM purchase_orders WHERE po_number = ?",
+            (po_num,),
         ).fetchone()
         if po_row is None:
-            raise ValueError(f"Purchase order '{po_number}' does not exist.")
-
+            raise ValueError(f"Purchase order '{po_num}' does not exist.")
+        eff_tax = (
+            _to_decimal(tax_rate_pct, "tax_rate_pct")
+            if tax_rate_pct is not None
+            else Decimal(str(po_row["tax_rate_pct"]))
+        )
         with conn:
             conn.execute(
                 """
                 INSERT INTO po_line_items (
                     po_number, line_no, item_code, ordered_qty, unit_price, tax_rate_pct
                 ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(po_number, line_no) DO UPDATE SET
-                    item_code = excluded.item_code,
-                    ordered_qty = excluded.ordered_qty,
-                    unit_price = excluded.unit_price,
-                    tax_rate_pct = excluded.tax_rate_pct
                 """,
-                (clean_po, int(line_no), clean_item, int(ordered_qty), float(unit_price), tax_val),
+                (po_num, l_no, item, qty, float(price), float(eff_tax)),
             )
-
-    return {
-        "po_number": clean_po,
-        "line_no": int(line_no),
-        "item_code": clean_item,
-        "ordered_qty": int(ordered_qty),
-        "unit_price": float(unit_price),
-        "tax_rate_pct": tax_val,
-    }
+            row = conn.execute(
+                "SELECT * FROM po_line_items WHERE po_number = ? AND line_no = ?",
+                (po_num, l_no),
+            ).fetchone()
+    return dict(row)
 
 
 def record_goods_receipt(
@@ -339,39 +314,36 @@ def record_goods_receipt(
     po_number: str,
     received_qty: int,
     received_at: Optional[str] = None,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    db_path: Path = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
-    """Record a Goods Receipt (GR) against an existing Purchase Order."""
-    if not gr_number or not gr_number.strip():
-        raise ValueError("gr_number is required.")
-    if received_qty < 0:
-        raise ValueError("received_qty cannot be negative.")
-
-    timestamp = received_at or _utc_now_iso()
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        po_row = conn.execute(
-            "SELECT po_number FROM purchase_orders WHERE po_number = ?",
-            (po_number.strip(),),
-        ).fetchone()
-        if po_row is None:
-            raise ValueError(f"Purchase order '{po_number}' does not exist.")
+    gr_num = str(gr_number).strip()
+    po_num = str(po_number).strip()
+    if not gr_num or not po_num:
+        raise ValueError("gr_number and po_number are required.")
+    qty = int(received_qty)
+    if qty < 0:
+        raise ValueError("received_qty cannot be negative.")
+    ts = str(received_at).strip() if received_at else _now_iso()
 
+    with get_connection(db_path) as conn:
+        po_exists = conn.execute(
+            "SELECT 1 FROM purchase_orders WHERE po_number = ?", (po_num,)
+        ).fetchone()
+        if po_exists is None:
+            raise ValueError(f"Cannot record GR '{gr_num}': PO '{po_num}' does not exist.")
         with conn:
             conn.execute(
                 """
                 INSERT INTO goods_receipts (gr_number, po_number, received_qty, received_at)
                 VALUES (?, ?, ?, ?)
                 """,
-                (gr_number.strip(), po_number.strip(), int(received_qty), timestamp),
+                (gr_num, po_num, qty, ts),
             )
-
-    return {
-        "gr_number": gr_number.strip(),
-        "po_number": po_number.strip(),
-        "received_qty": int(received_qty),
-        "received_at": timestamp,
-    }
+            row = conn.execute(
+                "SELECT * FROM goods_receipts WHERE gr_number = ?", (gr_num,)
+            ).fetchone()
+    return dict(row)
 
 
 def add_gr_line_item(
@@ -379,49 +351,35 @@ def add_gr_line_item(
     line_no: int,
     item_code: str,
     received_qty: int,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    db_path: Path = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
-    """Add or replace a line item on an existing Goods Receipt."""
-    if line_no <= 0:
-        raise ValueError("line_no must be greater than 0.")
-    if not item_code or not item_code.strip():
-        raise ValueError("item_code is required.")
-    if received_qty < 0:
-        raise ValueError("received_qty cannot be negative.")
-
-    clean_gr = gr_number.strip()
-    clean_item = item_code.strip()
-
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        gr_row = conn.execute(
-            "SELECT gr_number, po_number FROM goods_receipts WHERE gr_number = ?",
-            (clean_gr,),
-        ).fetchone()
-        if gr_row is None:
-            raise ValueError(f"Goods receipt '{gr_number}' does not exist.")
+    gr_num = str(gr_number).strip()
+    l_no = int(line_no)
+    item = str(item_code).strip()
+    qty = int(received_qty)
+    if not gr_num or l_no <= 0 or not item or qty < 0:
+        raise ValueError("Invalid GR line item fields.")
 
-        po_num = str(gr_row["po_number"])
+    with get_connection(db_path) as conn:
+        gr_exists = conn.execute(
+            "SELECT 1 FROM goods_receipts WHERE gr_number = ?", (gr_num,)
+        ).fetchone()
+        if gr_exists is None:
+            raise ValueError(f"Goods receipt '{gr_num}' does not exist.")
         with conn:
             conn.execute(
                 """
-                INSERT INTO gr_line_items (
-                    gr_number, po_number, line_no, item_code, received_qty
-                ) VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(gr_number, line_no) DO UPDATE SET
-                    item_code = excluded.item_code,
-                    received_qty = excluded.received_qty
+                INSERT INTO gr_line_items (gr_number, line_no, item_code, received_qty)
+                VALUES (?, ?, ?, ?)
                 """,
-                (clean_gr, po_num, int(line_no), clean_item, int(received_qty)),
+                (gr_num, l_no, item, qty),
             )
-
-    return {
-        "gr_number": clean_gr,
-        "po_number": po_num,
-        "line_no": int(line_no),
-        "item_code": clean_item,
-        "received_qty": int(received_qty),
-    }
+            row = conn.execute(
+                "SELECT * FROM gr_line_items WHERE gr_number = ? AND line_no = ?",
+                (gr_num, l_no),
+            ).fetchone()
+    return dict(row)
 
 
 def record_credit_memo(
@@ -433,74 +391,40 @@ def record_credit_memo(
     line_no: Optional[int] = None,
     reason: str = "",
     created_at: Optional[str] = None,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    db_path: Path = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
-    """Record a credit memo / returned goods quantity against a PO (and optional invoice/line/item)."""
-    if not memo_number or not memo_number.strip():
-        raise ValueError("memo_number is required.")
-    if returned_qty <= 0:
-        raise ValueError("returned_qty must be greater than 0.")
-    if line_no is not None and int(line_no) <= 0:
-        raise ValueError("line_no must be greater than 0.")
-
-    clean_memo = memo_number.strip()
-    clean_po = po_number.strip()
-    clean_inv = invoice_number.strip() if invoice_number and invoice_number.strip() else None
-    clean_item = item_code.strip() if item_code and item_code.strip() else None
-    clean_line = int(line_no) if line_no is not None else None
-    timestamp = created_at or _utc_now_iso()
-
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        po_row = conn.execute(
-            "SELECT po_number FROM purchase_orders WHERE po_number = ?",
-            (clean_po,),
+    m_num = str(memo_number).strip()
+    po_num = str(po_number).strip()
+    qty = int(returned_qty)
+    if not m_num or not po_num:
+        raise ValueError("memo_number and po_number are required.")
+    if qty <= 0:
+        raise ValueError("returned_qty must be greater than 0.")
+    inv_clean = str(invoice_number).strip() if invoice_number and str(invoice_number).strip() else None
+    item_clean = str(item_code).strip() if item_code and str(item_code).strip() else None
+    l_no_clean = int(line_no) if line_no is not None else None
+    ts = str(created_at).strip() if created_at else _now_iso()
+
+    with get_connection(db_path) as conn:
+        po_exists = conn.execute(
+            "SELECT 1 FROM purchase_orders WHERE po_number = ?", (po_num,)
         ).fetchone()
-        if po_row is None:
-            raise ValueError(f"Purchase order '{po_number}' does not exist.")
-
-        if clean_inv is not None:
-            inv_row = conn.execute(
-                "SELECT invoice_number, po_number FROM vendor_invoices WHERE invoice_number = ?",
-                (clean_inv,),
-            ).fetchone()
-            if inv_row is None:
-                raise ValueError(f"Invoice '{clean_inv}' does not exist.")
-            if inv_row["po_number"] != clean_po:
-                raise ValueError(
-                    f"Invoice '{clean_inv}' belongs to PO '{inv_row['po_number']}', not '{clean_po}'."
-                )
-
+        if po_exists is None:
+            raise ValueError(f"Purchase order '{po_num}' does not exist.")
         with conn:
             conn.execute(
                 """
                 INSERT INTO credit_memos (
-                    memo_number, po_number, invoice_number, item_code,
-                    line_no, returned_qty, reason, created_at
+                    memo_number, po_number, invoice_number, item_code, line_no, returned_qty, reason, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (
-                    clean_memo,
-                    clean_po,
-                    clean_inv,
-                    clean_item,
-                    clean_line,
-                    int(returned_qty),
-                    reason.strip(),
-                    timestamp,
-                ),
+                (m_num, po_num, inv_clean, item_clean, l_no_clean, qty, str(reason).strip(), ts),
             )
-
-    return {
-        "memo_number": clean_memo,
-        "po_number": clean_po,
-        "invoice_number": clean_inv,
-        "item_code": clean_item,
-        "line_no": clean_line,
-        "returned_qty": int(returned_qty),
-        "reason": reason.strip(),
-        "created_at": timestamp,
-    }
+            row = conn.execute(
+                "SELECT * FROM credit_memos WHERE memo_number = ?", (m_num,)
+            ).fetchone()
+    return dict(row)
 
 
 def record_vendor_invoice(
@@ -510,68 +434,43 @@ def record_vendor_invoice(
     billed_qty: int,
     billed_unit_price: float,
     invoice_date: Optional[str] = None,
-    strict_vendor: bool = False,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    db_path: Path = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
-    """Record a Vendor Invoice against an existing Purchase Order."""
-    if not invoice_number or not invoice_number.strip():
-        raise ValueError("invoice_number is required.")
-    if not vendor_name or not vendor_name.strip():
-        raise ValueError("vendor_name is required.")
-    if billed_qty <= 0:
-        raise ValueError("billed_qty must be greater than 0.")
-    if billed_unit_price < 0:
-        raise ValueError("billed_unit_price cannot be negative.")
-
-    clean_inv = invoice_number.strip()
-    clean_po = po_number.strip()
-    clean_vendor = vendor_name.strip()
-    inv_date = invoice_date or _utc_now_iso()
-
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        po_row = conn.execute(
-            "SELECT po_number, vendor_name FROM purchase_orders WHERE po_number = ?",
-            (clean_po,),
+    inv_num = str(invoice_number).strip()
+    po_num = str(po_number).strip()
+    vendor = str(vendor_name).strip()
+    if not inv_num or not po_num or not vendor:
+        raise ValueError("invoice_number, po_number, and vendor_name are required.")
+    qty = int(billed_qty)
+    if qty <= 0:
+        raise ValueError("billed_qty must be greater than 0.")
+    price = _to_decimal(billed_unit_price, "billed_unit_price")
+    if price < 0:
+        raise ValueError("billed_unit_price cannot be negative.")
+    inv_dt = str(invoice_date).strip() if invoice_date else _now_iso()
+
+    with get_connection(db_path) as conn:
+        po_exists = conn.execute(
+            "SELECT 1 FROM purchase_orders WHERE po_number = ?", (po_num,)
         ).fetchone()
-        if po_row is None:
-            raise ValueError(f"Purchase order '{po_number}' does not exist.")
-
-        po_vendor = str(po_row["vendor_name"]).strip()
-        vendor_mismatch = po_vendor.lower() != clean_vendor.lower()
-        if strict_vendor and vendor_mismatch:
+        if po_exists is None:
             raise ValueError(
-                f"Vendor '{clean_vendor}' does not match PO '{clean_po}' vendor '{po_vendor}'."
+                f"Cannot record invoice '{inv_num}': PO '{po_num}' does not exist."
             )
-
         with conn:
             conn.execute(
                 """
                 INSERT INTO vendor_invoices (
-                    invoice_number, po_number, vendor_name, billed_qty,
-                    billed_unit_price, invoice_date
+                    invoice_number, po_number, vendor_name, billed_qty, billed_unit_price, invoice_date
                 ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (
-                    clean_inv,
-                    clean_po,
-                    clean_vendor,
-                    int(billed_qty),
-                    float(billed_unit_price),
-                    inv_date,
-                ),
+                (inv_num, po_num, vendor, qty, float(price), inv_dt),
             )
-
-    return {
-        "invoice_number": clean_inv,
-        "po_number": clean_po,
-        "vendor_name": clean_vendor,
-        "po_vendor_name": po_vendor,
-        "vendor_mismatch": vendor_mismatch,
-        "billed_qty": int(billed_qty),
-        "billed_unit_price": float(billed_unit_price),
-        "invoice_date": inv_date,
-    }
+            row = conn.execute(
+                "SELECT * FROM vendor_invoices WHERE invoice_number = ?", (inv_num,)
+            ).fetchone()
+    return dict(row)
 
 
 def add_invoice_line_item(
@@ -580,270 +479,82 @@ def add_invoice_line_item(
     item_code: str,
     billed_qty: int,
     billed_unit_price: float,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    db_path: Path = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
-    """Add or replace a line item on an existing Vendor Invoice."""
-    if line_no <= 0:
-        raise ValueError("line_no must be greater than 0.")
-    if not item_code or not item_code.strip():
-        raise ValueError("item_code is required.")
-    if billed_qty <= 0:
-        raise ValueError("billed_qty must be greater than 0.")
-    if billed_unit_price < 0:
-        raise ValueError("billed_unit_price cannot be negative.")
-
-    clean_inv = invoice_number.strip()
-    clean_item = item_code.strip()
-
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        inv_row = conn.execute(
-            "SELECT invoice_number, po_number FROM vendor_invoices WHERE invoice_number = ?",
-            (clean_inv,),
-        ).fetchone()
-        if inv_row is None:
-            raise ValueError(f"Invoice '{invoice_number}' does not exist.")
+    inv_num = str(invoice_number).strip()
+    l_no = int(line_no)
+    item = str(item_code).strip()
+    qty = int(billed_qty)
+    price = _to_decimal(billed_unit_price, "billed_unit_price")
+    if not inv_num or l_no <= 0 or not item or qty <= 0 or price < 0:
+        raise ValueError("Invalid invoice line item fields.")
 
-        po_num = str(inv_row["po_number"])
+    with get_connection(db_path) as conn:
+        inv_exists = conn.execute(
+            "SELECT 1 FROM vendor_invoices WHERE invoice_number = ?", (inv_num,)
+        ).fetchone()
+        if inv_exists is None:
+            raise ValueError(f"Vendor invoice '{inv_num}' does not exist.")
         with conn:
             conn.execute(
                 """
                 INSERT INTO invoice_line_items (
-                    invoice_number, po_number, line_no, item_code, billed_qty, billed_unit_price
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(invoice_number, line_no) DO UPDATE SET
-                    item_code = excluded.item_code,
-                    billed_qty = excluded.billed_qty,
-                    billed_unit_price = excluded.billed_unit_price
+                    invoice_number, line_no, item_code, billed_qty, billed_unit_price
+                ) VALUES (?, ?, ?, ?, ?)
                 """,
-                (clean_inv, po_num, int(line_no), clean_item, int(billed_qty), float(billed_unit_price)),
+                (inv_num, l_no, item, qty, float(price)),
             )
-
-    return {
-        "invoice_number": clean_inv,
-        "po_number": po_num,
-        "line_no": int(line_no),
-        "item_code": clean_item,
-        "billed_qty": int(billed_qty),
-        "billed_unit_price": float(billed_unit_price),
-    }
+            row = conn.execute(
+                "SELECT * FROM invoice_line_items WHERE invoice_number = ? AND line_no = ?",
+                (inv_num, l_no),
+            ).fetchone()
+    return dict(row)
 
 
-def evaluate_invoice_lines(
+def _record_audit_history(
+    conn: sqlite3.Connection,
     invoice_number: str,
-    price_tolerance_pct: float = 0.0,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
-) -> Dict[str, Any]:
-    """Evaluate multi-line invoice items against PO lines, GR lines/receipts, credit memos, tax, and FX."""
-    if price_tolerance_pct < 0:
-        raise ValueError("price_tolerance_pct cannot be negative.")
-
-    clean_inv = invoice_number.strip()
-    init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        inv_row = conn.execute(
-            "SELECT * FROM vendor_invoices WHERE invoice_number = ?",
-            (clean_inv,),
-        ).fetchone()
-        if inv_row is None:
-            raise ValueError(f"Invoice '{invoice_number}' not found.")
-
-        po_num = str(inv_row["po_number"])
-        po_row = conn.execute(
-            "SELECT * FROM purchase_orders WHERE po_number = ?",
-            (po_num,),
-        ).fetchone()
-        if po_row is None:
-            raise ValueError(f"Linked PO '{po_num}' not found.")
-
-        po_lines_by_no = {
-            int(r["line_no"]): dict(r)
-            for r in conn.execute(
-                "SELECT * FROM po_line_items WHERE po_number = ? ORDER BY line_no ASC",
-                (po_num,),
-            ).fetchall()
-        }
-        po_lines_by_item = {
-            str(r["item_code"]).strip().lower(): dict(r)
-            for r in po_lines_by_no.values()
-        }
-
-        gr_lines_rows = conn.execute(
-            "SELECT * FROM gr_line_items WHERE po_number = ?",
-            (po_num,),
-        ).fetchall()
-        gr_by_line: Dict[int, int] = {}
-        gr_by_item: Dict[str, int] = {}
-        for grl in gr_lines_rows:
-            l_key = int(grl["line_no"])
-            i_key = str(grl["item_code"]).strip().lower()
-            qty_val = int(grl["received_qty"])
-            gr_by_line[l_key] = gr_by_line.get(l_key, 0) + qty_val
-            gr_by_item[i_key] = gr_by_item.get(i_key, 0) + qty_val
-
-        total_gr_header = int(
-            conn.execute(
-                "SELECT COALESCE(SUM(received_qty), 0) AS total_received FROM goods_receipts WHERE po_number = ?",
-                (po_num,),
-            ).fetchone()["total_received"]
-        )
-
-        memo_rows = conn.execute(
-            """
-            SELECT * FROM credit_memos
-            WHERE po_number = ?
-              AND (invoice_number IS NULL OR invoice_number = ?)
-            """,
-            (po_num, clean_inv),
-        ).fetchall()
-
-        inv_lines = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT * FROM invoice_line_items WHERE invoice_number = ? ORDER BY line_no ASC",
-                (clean_inv,),
-            ).fetchall()
-        ]
-
-    currency = str(po_row["currency"] or "IDR").upper()
-    default_tax = float(po_row["tax_rate_pct"] or 0.0)
-    fx_rate = float(po_row["fx_rate_to_base"] or 1.0)
-
-    line_evaluations: List[Dict[str, Any]] = []
-    total_net_base = Decimal("0.00")
-    total_tax_base = Decimal("0.00")
-    total_gross_base = Decimal("0.00")
-    discrepancies: List[str] = []
-
-    for il in inv_lines:
-        lno = int(il["line_no"])
-        item_str = str(il["item_code"]).strip()
-        item_lower = item_str.lower()
-        billed_qty = int(il["billed_qty"])
-        billed_price = float(il["billed_unit_price"])
-
-        po_line = po_lines_by_no.get(lno) or po_lines_by_item.get(item_lower)
-        line_tax = (
-            float(po_line["tax_rate_pct"])
-            if (po_line and po_line["tax_rate_pct"] is not None)
-            else default_tax
-        )
-
-        totals = compute_tax_and_fx_totals(
-            billed_qty=billed_qty,
-            billed_unit_price=billed_price,
-            tax_rate_pct=line_tax,
-            fx_rate_to_base=fx_rate,
-        )
-        total_net_base += _to_decimal(totals["net_amount_base"])
-        total_tax_base += _to_decimal(totals["tax_amount_base"])
-        total_gross_base += _to_decimal(totals["gross_amount_base"])
-
-        if gr_lines_rows:
-            raw_received = gr_by_line.get(lno, gr_by_item.get(item_lower, 0))
-        else:
-            raw_received = total_gr_header
-
-        returned_qty = 0
-        for m in memo_rows:
-            m_line = int(m["line_no"]) if m["line_no"] is not None else None
-            m_item = str(m["item_code"]).strip().lower() if m["item_code"] else None
-            if m_line is not None and m_line == lno:
-                returned_qty += int(m["returned_qty"])
-            elif m_item is not None and m_item == item_lower:
-                returned_qty += int(m["returned_qty"])
-            elif m_line is None and m_item is None and len(inv_lines) == 1:
-                returned_qty += int(m["returned_qty"])
-
-        net_received = max(0, raw_received - returned_qty)
-
-        if po_line is None:
-            line_status = STATUS_REJECTED_OVERBILLED
-            line_reason = f"Line {lno} ({item_str}) not found on PO '{po_num}'."
-            variance_pct = 0.0
-            po_qty = 0
-        else:
-            po_qty = int(po_line["ordered_qty"])
-            po_price = float(po_line["unit_price"])
-            variance_pct = calculate_price_variance_pct(po_price, billed_price)
-            eff_tol = get_effective_tolerance_pct(
-                item_code=item_str,
-                currency=currency,
-                invoice_amount=totals["gross_amount_base"],
-                default_tolerance_pct=price_tolerance_pct,
-                db_path=db_path,
-            )
-            if billed_qty > po_qty or billed_qty > net_received:
-                line_status = STATUS_REJECTED_OVERBILLED
-                line_reason = (
-                    f"Line {lno} ({item_str}) billed ({billed_qty}) > PO ({po_qty}) "
-                    f"or net GR ({net_received})."
-                )
-            elif not (po_qty == net_received == billed_qty):
-                line_status = STATUS_HOLD_QTY_MISMATCH
-                line_reason = (
-                    f"Line {lno} ({item_str}) qty mismatch PO ({po_qty}), "
-                    f"net GR ({net_received}), INV ({billed_qty})."
-                )
-            elif abs(_to_decimal(variance_pct)) > _to_decimal(eff_tol):
-                line_status = STATUS_HOLD_PRICE_VARIANCE
-                line_reason = (
-                    f"Line {lno} ({item_str}) price variance {variance_pct:+.2f}% "
-                    f"> +/-{eff_tol:.2f}%."
-                )
-            else:
-                line_status = STATUS_APPROVED
-                line_reason = f"Line {lno} ({item_str}) matched."
-
-        if line_status != STATUS_APPROVED:
-            discrepancies.append(line_reason)
-
-        line_evaluations.append(
-            {
-                "line_no": lno,
-                "item_code": item_str,
-                "ordered_qty": po_qty,
-                "received_qty": net_received,
-                "returned_qty": returned_qty,
-                "billed_qty": billed_qty,
-                "billed_unit_price": billed_price,
-                "price_variance_pct": variance_pct,
-                "net_amount_base": totals["net_amount_base"],
-                "tax_amount_base": totals["tax_amount_base"],
-                "gross_amount_base": totals["gross_amount_base"],
-                "status": line_status,
-                "reason": line_reason,
-            }
-        )
-
-    if any(x["status"] == STATUS_REJECTED_OVERBILLED for x in line_evaluations):
-        overall_status = STATUS_REJECTED_OVERBILLED
-    elif any(x["status"] == STATUS_HOLD_QTY_MISMATCH for x in line_evaluations):
-        overall_status = STATUS_HOLD_QTY_MISMATCH
-    elif any(x["status"] == STATUS_HOLD_PRICE_VARIANCE for x in line_evaluations):
-        overall_status = STATUS_HOLD_PRICE_VARIANCE
-    else:
-        overall_status = STATUS_APPROVED
-
-    return {
-        "invoice_number": clean_inv,
-        "po_number": po_num,
-        "line_count": len(line_evaluations),
-        "overall_status": overall_status,
-        "net_amount_base": _round_money(total_net_base),
-        "tax_amount_base": _round_money(total_tax_base),
-        "gross_amount_base": _round_money(total_gross_base),
-        "discrepancies": discrepancies,
-        "lines": line_evaluations,
-    }
+    previous_status: Optional[str],
+    new_status: str,
+    actor: str,
+    reason: str,
+    changed_at: str,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO audit_history (
+            invoice_number, previous_status, new_status, actor, reason, changed_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (invoice_number, previous_status, new_status, actor, reason, changed_at),
+    )
 
 
-def find_duplicate_invoices(
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+def get_audit_history(
+    invoice_number: Optional[str] = None, db_path: Path = DEFAULT_DB_PATH
 ) -> List[Dict[str, Any]]:
-    """Detect invoices sharing the same PO, vendor, billed quantity, and unit price."""
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
+    with get_connection(db_path) as conn:
+        if invoice_number and invoice_number.strip():
+            rows = conn.execute(
+                """
+                SELECT * FROM audit_history
+                WHERE invoice_number = ?
+                ORDER BY id DESC
+                """,
+                (invoice_number.strip(),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM audit_history ORDER BY id DESC"
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def find_duplicate_invoices(db_path: Path = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
         rows = conn.execute(
             """
             SELECT
@@ -856,222 +567,642 @@ def find_duplicate_invoices(
             FROM vendor_invoices
             GROUP BY po_number, vendor_name, billed_qty, billed_unit_price
             HAVING COUNT(*) > 1
-            ORDER BY po_number, vendor_name
+            ORDER BY duplicate_count DESC, po_number ASC
             """
         ).fetchall()
-    return [dict(row) for row in rows]
+    return [dict(r) for r in rows]
 
 
 def detect_invoice_anomalies(
-    invoice_number: str,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    invoice_number: str, db_path: Path = DEFAULT_DB_PATH
 ) -> Dict[str, Any]:
-    """Detect duplicate, near-duplicate invoice numbers, and split invoicing patterns."""
-    clean_inv = invoice_number.strip()
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        inv_row = conn.execute(
-            "SELECT * FROM vendor_invoices WHERE invoice_number = ?",
-            (clean_inv,),
+    inv_num = str(invoice_number).strip()
+    with get_connection(db_path) as conn:
+        inv = conn.execute(
+            "SELECT * FROM vendor_invoices WHERE invoice_number = ?", (inv_num,)
         ).fetchone()
-        if inv_row is None:
-            raise ValueError(f"Invoice '{invoice_number}' not found.")
+        if inv is None:
+            raise ValueError(f"Invoice '{inv_num}' not found.")
 
-        po_row = conn.execute(
-            "SELECT * FROM purchase_orders WHERE po_number = ?",
-            (inv_row["po_number"],),
-        ).fetchone()
-
-        same_po_rows = conn.execute(
+        same_po_invs = conn.execute(
             """
             SELECT invoice_number, vendor_name, billed_qty, billed_unit_price, invoice_date
             FROM vendor_invoices
-            WHERE po_number = ?
+            WHERE po_number = ? AND invoice_number != ?
             """,
-            (inv_row["po_number"],),
+            (inv["po_number"], inv_num),
         ).fetchall()
 
-    is_exact_duplicate = False
-    for r in same_po_rows:
-        if (
-            r["invoice_number"] != clean_inv
-            and str(r["vendor_name"]).strip().lower() == str(inv_row["vendor_name"]).strip().lower()
-            and int(r["billed_qty"]) == int(inv_row["billed_qty"])
-            and float(r["billed_unit_price"]) == float(inv_row["billed_unit_price"])
-        ):
-            is_exact_duplicate = True
-            break
-
-    target_stem = _normalize_invoice_stem(clean_inv)
-    near_duplicates: List[str] = []
-    for r in same_po_rows:
-        if r["invoice_number"] == clean_inv:
-            continue
-        other_stem = _normalize_invoice_stem(str(r["invoice_number"]))
-        if other_stem == target_stem:
-            near_duplicates.append(str(r["invoice_number"]))
-
-    other_invoices_same_po = [r for r in same_po_rows if r["invoice_number"] != clean_inv]
-    split_invoice_suspected = False
-    if po_row is not None and len(other_invoices_same_po) >= 1:
-        ordered_qty = int(po_row["ordered_qty"])
-        if int(inv_row["billed_qty"]) < ordered_qty:
-            split_invoice_suspected = True
+        po = conn.execute(
+            "SELECT * FROM purchase_orders WHERE po_number = ?", (inv["po_number"],)
+        ).fetchone()
 
     flags: List[str] = []
-    if is_exact_duplicate:
-        flags.append("EXACT_DUPLICATE")
-    if near_duplicates:
-        flags.append(f"NEAR_DUPLICATE({','.join(near_duplicates)})")
-    if split_invoice_suspected:
-        flags.append("SPLIT_INVOICING")
+    near_duplicates: List[str] = []
+    for other in same_po_invs:
+        same_qty = int(other["billed_qty"]) == int(inv["billed_qty"])
+        same_price = abs(float(other["billed_unit_price"]) - float(inv["billed_unit_price"])) < 1e-6
+        if same_qty and same_price:
+            flags.append("EXACT_DUPLICATE_ON_PO")
+            near_duplicates.append(str(other["invoice_number"]))
+        elif same_qty or same_price:
+            flags.append("NEAR_DUPLICATE_ON_PO")
+            near_duplicates.append(str(other["invoice_number"]))
 
+    if po is not None and str(po["vendor_name"]).strip().lower() != str(inv["vendor_name"]).strip().lower():
+        flags.append("VENDOR_MISMATCH_VS_PO")
+
+    if len(same_po_invs) >= 2:
+        flags.append("POSSIBLE_SPLIT_INVOICING")
+
+    risk_score = min(100.0, float(len(flags) * 25))
     return {
-        "invoice_number": clean_inv,
-        "po_number": inv_row["po_number"],
-        "is_exact_duplicate": is_exact_duplicate,
+        "invoice_number": inv_num,
+        "po_number": str(inv["po_number"]),
+        "anomaly_flags": flags,
         "near_duplicate_invoices": near_duplicates,
-        "split_invoice_suspected": split_invoice_suspected,
-        "flags": flags,
+        "anomaly_risk_score": risk_score,
     }
 
 
-def _classify_match(
+def _compute_invoice_risk_score(
+    status: str,
+    abs_var_pct: Decimal,
     ordered_qty: int,
-    received_qty: int,
+    net_received_qty: int,
     billed_qty: int,
-    cumulative_billed_qty: int,
-    po_unit_price: float,
-    billed_unit_price: float,
-    price_tolerance_pct: float,
-    returned_qty: int = 0,
-    is_duplicate: bool = False,
-) -> Tuple[str, str, float]:
-    """Determine 3-way matching status, reason, and price variance percentage."""
-    if price_tolerance_pct < 0:
+    anomaly_score: float,
+) -> float:
+    score = Decimal("0")
+    if status == STATUS_REJECTED_OVERBILLED:
+        score += Decimal("55")
+    elif status in (STATUS_HOLD_QTY_MISMATCH, STATUS_HOLD_PRICE_VARIANCE):
+        score += Decimal("30")
+    else:
+        score += Decimal("5")
+
+    if ordered_qty > 0 and billed_qty > ordered_qty:
+        over_pct = ((Decimal(billed_qty - ordered_qty) / Decimal(ordered_qty)) * Decimal("100"))
+        score += min(Decimal("25"), over_pct)
+    if net_received_qty < ordered_qty:
+        score += Decimal("10")
+
+    score += min(Decimal("20"), abs_var_pct * Decimal("2"))
+    score += Decimal(str(anomaly_score)) * Decimal("0.35")
+    if score > Decimal("100"):
+        score = Decimal("100")
+    return _round_2(score)
+
+
+def evaluate_invoice_lines(
+    invoice_number: str,
+    price_tolerance_pct: float = 0.0,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> Dict[str, Any]:
+    init_db(db_path)
+    inv_num = str(invoice_number).strip()
+    if not inv_num:
+        raise ValueError("invoice_number is required.")
+    base_tol = _to_decimal(price_tolerance_pct, "price_tolerance_pct")
+    if base_tol < 0:
         raise ValueError("price_tolerance_pct cannot be negative.")
 
-    variance_pct = calculate_price_variance_pct(po_unit_price, billed_unit_price)
-    tolerance = _to_decimal(price_tolerance_pct)
-    abs_variance = abs(_to_decimal(variance_pct))
-    effective_received_qty = max(0, received_qty - max(0, returned_qty))
+    with get_connection(db_path) as conn:
+        inv = conn.execute(
+            "SELECT * FROM vendor_invoices WHERE invoice_number = ?", (inv_num,)
+        ).fetchone()
+        if inv is None:
+            raise ValueError(f"Invoice '{inv_num}' not found.")
+        po = conn.execute(
+            "SELECT * FROM purchase_orders WHERE po_number = ?", (inv["po_number"],)
+        ).fetchone()
+        if po is None:
+            raise ValueError(f"PO '{inv['po_number']}' not found.")
 
-    if billed_qty > ordered_qty or billed_qty > effective_received_qty:
-        return (
-            STATUS_REJECTED_OVERBILLED,
-            (
-                f"Billed qty ({billed_qty}) exceeds PO ordered qty ({ordered_qty}) "
-                f"or net GR received qty ({effective_received_qty})."
-            ),
-            variance_pct,
+        inv_lines = conn.execute(
+            "SELECT * FROM invoice_line_items WHERE invoice_number = ? ORDER BY line_no ASC",
+            (inv_num,),
+        ).fetchall()
+        po_lines = conn.execute(
+            "SELECT * FROM po_line_items WHERE po_number = ?", (inv["po_number"],)
+        ).fetchall()
+        gr_lines = conn.execute(
+            """
+            SELECT gli.item_code, gli.line_no, gli.received_qty
+            FROM gr_line_items gli
+            JOIN goods_receipts gr ON gr.gr_number = gli.gr_number
+            WHERE gr.po_number = ?
+            """,
+            (inv["po_number"],),
+        ).fetchall()
+        cm_rows = conn.execute(
+            """
+            SELECT item_code, line_no, returned_qty
+            FROM credit_memos
+            WHERE po_number = ? AND (invoice_number IS NULL OR invoice_number = ?)
+            """,
+            (inv["po_number"], inv_num),
+        ).fetchall()
+
+    po_by_line = {int(r["line_no"]): r for r in po_lines}
+    po_by_item = {str(r["item_code"]): r for r in po_lines}
+
+    gr_qty_by_line: Dict[int, int] = {}
+    gr_qty_by_item: Dict[str, int] = {}
+    for g in gr_lines:
+        l_no = int(g["line_no"])
+        itm = str(g["item_code"])
+        rq = int(g["received_qty"])
+        gr_qty_by_line[l_no] = gr_qty_by_line.get(l_no, 0) + rq
+        gr_qty_by_item[itm] = gr_qty_by_item.get(itm, 0) + rq
+
+    cm_qty_by_line: Dict[int, int] = {}
+    cm_qty_by_item: Dict[str, int] = {}
+    for c in cm_rows:
+        rq = int(c["returned_qty"])
+        if c["line_no"] is not None:
+            l_no = int(c["line_no"])
+            cm_qty_by_line[l_no] = cm_qty_by_line.get(l_no, 0) + rq
+        if c["item_code"]:
+            itm = str(c["item_code"])
+            cm_qty_by_item[itm] = cm_qty_by_item.get(itm, 0) + rq
+
+    fx_rate = Decimal(str(po["fx_rate_to_base"]))
+    default_tax = Decimal(str(po["tax_rate_pct"]))
+    vendor_name = str(inv["vendor_name"])
+
+    evaluated_lines: List[Dict[str, Any]] = []
+    net_doc_total = Decimal("0")
+    tax_doc_total = Decimal("0")
+    gross_doc_total = Decimal("0")
+    net_base_total = Decimal("0")
+    tax_base_total = Decimal("0")
+    gross_base_total = Decimal("0")
+
+    statuses_found: List[str] = []
+
+    for line in inv_lines:
+        l_no = int(line["line_no"])
+        itm = str(line["item_code"])
+        b_qty = int(line["billed_qty"])
+        b_price = Decimal(str(line["billed_unit_price"]))
+
+        po_l = po_by_line.get(l_no) or po_by_item.get(itm)
+        if po_l is not None:
+            o_qty = int(po_l["ordered_qty"])
+            o_price = Decimal(str(po_l["unit_price"]))
+            tax_pct = Decimal(str(po_l["tax_rate_pct"]))
+        else:
+            o_qty = int(po["ordered_qty"])
+            o_price = Decimal(str(po["unit_price"]))
+            tax_pct = default_tax
+
+        raw_gr = gr_qty_by_line.get(l_no, gr_qty_by_item.get(itm, 0))
+        ret_qty = cm_qty_by_line.get(l_no, cm_qty_by_item.get(itm, 0))
+        net_gr = max(0, raw_gr - ret_qty)
+        eff_tol = Decimal(str(resolve_tolerance_pct(base_tol, vendor_name=vendor_name, item_code=itm, db_path=db_path)))
+
+        var_pct = Decimal(str(calculate_price_variance_pct(o_price, b_price)))
+        if b_qty > o_qty or b_qty > net_gr:
+            l_status = STATUS_REJECTED_OVERBILLED
+        elif abs(var_pct) > eff_tol:
+            l_status = STATUS_HOLD_PRICE_VARIANCE
+        elif b_qty != o_qty or b_qty != net_gr:
+            l_status = STATUS_HOLD_QTY_MISMATCH
+        else:
+            l_status = STATUS_APPROVED
+
+        statuses_found.append(l_status)
+        totals = compute_tax_and_fx_totals(b_qty, b_price, tax_rate_pct=tax_pct, fx_rate_to_base=fx_rate)
+        net_doc_total += Decimal(str(totals["net_amount_doc"]))
+        tax_doc_total += Decimal(str(totals["tax_amount_doc"]))
+        gross_doc_total += Decimal(str(totals["gross_amount_doc"]))
+        net_base_total += Decimal(str(totals["net_amount_base"]))
+        tax_base_total += Decimal(str(totals["tax_amount_base"]))
+        gross_base_total += Decimal(str(totals["gross_amount_base"]))
+
+        evaluated_lines.append(
+            {
+                "line_no": l_no,
+                "item_code": itm,
+                "ordered_qty": o_qty,
+                "received_qty": net_gr,
+                "billed_qty": b_qty,
+                "po_unit_price": _round_2(o_price),
+                "billed_unit_price": _round_2(b_price),
+                "price_variance_pct": float(var_pct),
+                "tolerance_pct": float(eff_tol),
+                "status": l_status,
+                **totals,
+            }
         )
 
-    if not (ordered_qty == effective_received_qty == billed_qty):
-        return (
-            STATUS_HOLD_QTY_MISMATCH,
-            (
-                f"Quantity mismatch across PO ({ordered_qty}), net GR ({effective_received_qty}), "
-                f"and Invoice ({billed_qty})."
-            ),
-            variance_pct,
-        )
+    if STATUS_REJECTED_OVERBILLED in statuses_found:
+        overall = STATUS_REJECTED_OVERBILLED
+    elif STATUS_HOLD_PRICE_VARIANCE in statuses_found:
+        overall = STATUS_HOLD_PRICE_VARIANCE
+    elif STATUS_HOLD_QTY_MISMATCH in statuses_found:
+        overall = STATUS_HOLD_QTY_MISMATCH
+    elif statuses_found:
+        overall = STATUS_APPROVED
+    else:
+        overall = STATUS_APPROVED
 
-    if abs_variance > tolerance:
-        return (
-            STATUS_HOLD_PRICE_VARIANCE,
-            (
-                f"Price variance {variance_pct:+.2f}% exceeds allowed tolerance "
-                f"+/-{float(tolerance):.2f}% (PO: {po_unit_price}, Invoice: {billed_unit_price})."
-            ),
-            variance_pct,
-        )
+    return {
+        "invoice_number": inv_num,
+        "po_number": str(inv["po_number"]),
+        "line_count": len(evaluated_lines),
+        "overall_status": overall,
+        "net_amount_doc": _round_2(net_doc_total),
+        "tax_amount_doc": _round_2(tax_doc_total),
+        "gross_amount_doc": _round_2(gross_doc_total),
+        "net_amount_base": _round_2(net_base_total),
+        "tax_amount_base": _round_2(tax_base_total),
+        "gross_amount_base": _round_2(gross_base_total),
+        "lines": evaluated_lines,
+    }
 
-    if (
-        not is_duplicate
-        and (cumulative_billed_qty > ordered_qty or cumulative_billed_qty > effective_received_qty)
-    ):
-        return (
-            STATUS_REJECTED_OVERBILLED,
-            (
-                f"Cumulative billed qty ({cumulative_billed_qty}) exceeds PO ordered qty "
-                f"({ordered_qty}) or net GR received qty ({effective_received_qty})."
-            ),
-            variance_pct,
-        )
 
-    return (
-        STATUS_APPROVED,
-        "PO, GR, and Invoice match within allowed quantity and price tolerance.",
-        variance_pct,
+def run_three_way_match(
+    invoice_number: str,
+    price_tolerance_pct: float = 0.0,
+    signing_secret: Optional[str] = None,
+    auto_approval_risk_threshold: Optional[float] = None,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> Dict[str, Any]:
+    init_db(db_path)
+    inv_num = str(invoice_number).strip()
+    if not inv_num:
+        raise ValueError("invoice_number is required.")
+    base_tol = _to_decimal(price_tolerance_pct, "price_tolerance_pct")
+    if base_tol < 0:
+        raise ValueError("price_tolerance_pct cannot be negative.")
+
+    with get_connection(db_path) as conn:
+        inv_row = conn.execute(
+            "SELECT * FROM vendor_invoices WHERE invoice_number = ?", (inv_num,)
+        ).fetchone()
+        if inv_row is None:
+            raise ValueError(f"Invoice '{inv_num}' not found.")
+
+        po_num = str(inv_row["po_number"])
+        po_row = conn.execute(
+            "SELECT * FROM purchase_orders WHERE po_number = ?", (po_num,)
+        ).fetchone()
+        if po_row is None:
+            raise ValueError(f"Associated PO '{po_num}' not found.")
+
+        gr_row = conn.execute(
+            "SELECT COALESCE(SUM(received_qty), 0) AS total_received FROM goods_receipts WHERE po_number = ?",
+            (po_num,),
+        ).fetchone()
+        cm_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(returned_qty), 0) AS total_returned
+            FROM credit_memos
+            WHERE po_number = ? AND (invoice_number IS NULL OR invoice_number = ?)
+            """,
+            (po_num, inv_num),
+        ).fetchone()
+
+        prev_audit = conn.execute(
+            "SELECT status FROM audit_results WHERE invoice_number = ?", (inv_num,)
+        ).fetchone()
+
+    ordered_qty = int(po_row["ordered_qty"])
+    raw_received_qty = int(gr_row["total_received"]) if gr_row else 0
+    returned_qty = int(cm_row["total_returned"]) if cm_row else 0
+    received_qty = max(0, raw_received_qty - returned_qty)
+    billed_qty = int(inv_row["billed_qty"])
+
+    po_price = Decimal(str(po_row["unit_price"]))
+    billed_price = Decimal(str(inv_row["billed_unit_price"]))
+    item_code = str(po_row["item_code"])
+    vendor_name = str(inv_row["vendor_name"])
+
+    eff_tol = Decimal(
+        str(
+            resolve_tolerance_pct(
+                base_tol, vendor_name=vendor_name, item_code=item_code, db_path=db_path
+            )
+        )
     )
+    var_pct = Decimal(str(calculate_price_variance_pct(po_price, billed_price)))
+    abs_var_pct = abs(var_pct)
+
+    if billed_qty > ordered_qty or billed_qty > received_qty:
+        status = STATUS_REJECTED_OVERBILLED
+        reason = (
+            f"Billed qty ({billed_qty}) exceeds PO ordered qty ({ordered_qty}) "
+            f"or net GR received qty ({received_qty})."
+        )
+    elif abs_var_pct > eff_tol:
+        status = STATUS_HOLD_PRICE_VARIANCE
+        reason = (
+            f"Price variance {var_pct:+.2f}% exceeds allowed tolerance +/-{eff_tol:.2f}% "
+            f"(PO: {po_price}, Invoice: {billed_price})."
+        )
+    elif billed_qty != ordered_qty or billed_qty != received_qty:
+        status = STATUS_HOLD_QTY_MISMATCH
+        reason = (
+            f"Quantity mismatch across PO ({ordered_qty}), net GR ({received_qty}), "
+            f"and Invoice ({billed_qty})."
+        )
+    else:
+        status = STATUS_APPROVED
+        reason = "PO, GR, and Invoice match within allowed quantity and price tolerance."
+
+    anomalies = detect_invoice_anomalies(inv_num, db_path=db_path)
+    if anomalies["anomaly_flags"]:
+        flags_str = ", ".join(anomalies["anomaly_flags"])
+        reason = f"{reason} Anomaly flags: {flags_str}."
+
+    risk_score = _compute_invoice_risk_score(
+        status=status,
+        abs_var_pct=abs_var_pct,
+        ordered_qty=ordered_qty,
+        net_received_qty=received_qty,
+        billed_qty=billed_qty,
+        anomaly_score=float(anomalies["anomaly_risk_score"]),
+    )
+
+    totals = compute_tax_and_fx_totals(
+        qty=billed_qty,
+        unit_price=billed_price,
+        tax_rate_pct=Decimal(str(po_row["tax_rate_pct"])),
+        fx_rate_to_base=Decimal(str(po_row["fx_rate_to_base"])),
+    )
+
+    audited_at = _now_iso()
+    prev_status_str = str(prev_audit["status"]) if prev_audit else None
+
+    with get_connection(db_path) as conn:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO audit_results (
+                    invoice_number, po_number, vendor_name, ordered_qty, received_qty,
+                    billed_qty, po_unit_price, billed_unit_price, price_variance_pct,
+                    status, reason, risk_score, gross_amount_base, audited_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(invoice_number) DO UPDATE SET
+                    po_number = excluded.po_number,
+                    vendor_name = excluded.vendor_name,
+                    ordered_qty = excluded.ordered_qty,
+                    received_qty = excluded.received_qty,
+                    billed_qty = excluded.billed_qty,
+                    po_unit_price = excluded.po_unit_price,
+                    billed_unit_price = excluded.billed_unit_price,
+                    price_variance_pct = excluded.price_variance_pct,
+                    status = excluded.status,
+                    reason = excluded.reason,
+                    risk_score = excluded.risk_score,
+                    gross_amount_base = excluded.gross_amount_base,
+                    audited_at = excluded.audited_at
+                """,
+                (
+                    inv_num,
+                    po_num,
+                    vendor_name,
+                    ordered_qty,
+                    received_qty,
+                    billed_qty,
+                    float(po_price),
+                    float(billed_price),
+                    float(var_pct),
+                    status,
+                    reason,
+                    risk_score,
+                    totals["gross_amount_base"],
+                    audited_at,
+                ),
+            )
+            _record_audit_history(
+                conn,
+                invoice_number=inv_num,
+                previous_status=prev_status_str,
+                new_status=status,
+                actor="system",
+                reason=reason,
+                changed_at=audited_at,
+            )
+            row = conn.execute(
+                "SELECT * FROM audit_results WHERE invoice_number = ?", (inv_num,)
+            ).fetchone()
+
+    result = dict(row)
+    result["tolerance_used_pct"] = float(eff_tol)
+    result["anomaly_flags"] = anomalies["anomaly_flags"]
+    result["totals"] = totals
+
+    if auto_approval_risk_threshold is not None and status != STATUS_APPROVED:
+        th = float(auto_approval_risk_threshold)
+        if risk_score <= th:
+            request_approval(
+                inv_num,
+                reason=f"Auto-routed for approval (risk {risk_score} <= {th}).",
+                db_path=db_path,
+            )
+
+    if status == STATUS_APPROVED and signing_secret:
+        dispatch_webhook_event(
+            inv_num,
+            event_type="invoice.approved",
+            signing_secret=signing_secret,
+            db_path=db_path,
+        )
+
+    return result
+
+
+def match_all_invoices(
+    price_tolerance_pct: float = 0.0,
+    signing_secret: Optional[str] = None,
+    auto_approval_risk_threshold: Optional[float] = None,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> List[Dict[str, Any]]:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT invoice_number FROM vendor_invoices ORDER BY id ASC"
+        ).fetchall()
+
+    results: List[Dict[str, Any]] = []
+    for r in rows:
+        results.append(
+            run_three_way_match(
+                str(r["invoice_number"]),
+                price_tolerance_pct=price_tolerance_pct,
+                signing_secret=signing_secret,
+                auto_approval_risk_threshold=auto_approval_risk_threshold,
+                db_path=db_path,
+            )
+        )
+    return results
+
+
+def override_audit_status(
+    invoice_number: str,
+    new_status: str,
+    override_reason: str,
+    actor: str = "auditor",
+    db_path: Path = DEFAULT_DB_PATH,
+) -> Dict[str, Any]:
+    init_db(db_path)
+    inv_num = str(invoice_number).strip()
+    target_status = str(new_status).strip().upper()
+    reason_clean = str(override_reason).strip()
+    actor_clean = str(actor).strip() or "auditor"
+
+    if target_status not in VALID_STATUSES:
+        raise ValueError(f"Invalid target status '{target_status}'.")
+    if not reason_clean:
+        raise ValueError("override_reason is required for manual status override.")
+
+    changed_at = _now_iso()
+    with get_connection(db_path) as conn:
+        existing = conn.execute(
+            "SELECT * FROM audit_results WHERE invoice_number = ?", (inv_num,)
+        ).fetchone()
+        if existing is None:
+            raise ValueError(f"Audit result for invoice '{inv_num}' not found.")
+        prev_status = str(existing["status"])
+        combined_reason = f"[OVERRIDE by {actor_clean}] {reason_clean}"
+
+        with conn:
+            conn.execute(
+                """
+                UPDATE audit_results
+                SET status = ?, reason = ?, audited_at = ?
+                WHERE invoice_number = ?
+                """,
+                (target_status, combined_reason, changed_at, inv_num),
+            )
+            _record_audit_history(
+                conn,
+                invoice_number=inv_num,
+                previous_status=prev_status,
+                new_status=target_status,
+                actor=actor_clean,
+                reason=combined_reason,
+                changed_at=changed_at,
+            )
+            updated = conn.execute(
+                "SELECT * FROM audit_results WHERE invoice_number = ?", (inv_num,)
+            ).fetchone()
+    return dict(updated)
 
 
 def request_approval(
     invoice_number: str,
     reason: str,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    db_path: Path = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
-    """Create a pending approval request for a high-risk or held invoice."""
-    clean_inv = invoice_number.strip()
-    if not reason or not reason.strip():
-        raise ValueError("reason is required to request approval.")
-
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        audit_row = conn.execute(
-            """
-            SELECT * FROM audit_results
-            WHERE invoice_number = ?
-            ORDER BY id DESC LIMIT 1
-            """,
-            (clean_inv,),
-        ).fetchone()
-        if audit_row is None:
-            raise ValueError(f"No audit result found for invoice '{invoice_number}'.")
+    inv_num = str(invoice_number).strip()
+    reason_clean = str(reason).strip()
+    if not inv_num or not reason_clean:
+        raise ValueError("invoice_number and reason are required.")
+    now = _now_iso()
 
-        requested_at = _utc_now_iso()
+    with get_connection(db_path) as conn:
+        inv = conn.execute(
+            "SELECT invoice_number FROM vendor_invoices WHERE invoice_number = ?", (inv_num,)
+        ).fetchone()
+        if inv is None:
+            raise ValueError(f"Invoice '{inv_num}' does not exist.")
         with conn:
-            cursor = conn.execute(
+            cur = conn.execute(
                 """
                 INSERT INTO approval_requests (
-                    invoice_number, po_number, vendor_name, risk_score,
-                    status, requested_reason, requested_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    invoice_number, requested_reason, status, created_at
+                ) VALUES (?, ?, ?, ?)
                 """,
-                (
-                    clean_inv,
-                    audit_row["po_number"],
-                    audit_row["vendor_name"],
-                    float(audit_row["risk_score"] or 0.0),
-                    APPROVAL_PENDING,
-                    reason.strip(),
-                    requested_at,
-                ),
+                (inv_num, reason_clean, APPROVAL_PENDING, now),
             )
-            req_id = cursor.lastrowid
+            row = conn.execute(
+                "SELECT * FROM approval_requests WHERE id = ?", (cur.lastrowid,)
+            ).fetchone()
+    return dict(row)
 
-    return {
-        "id": req_id,
-        "invoice_number": clean_inv,
-        "po_number": audit_row["po_number"],
-        "vendor_name": audit_row["vendor_name"],
-        "risk_score": float(audit_row["risk_score"] or 0.0),
-        "status": APPROVAL_PENDING,
-        "requested_reason": reason.strip(),
-        "requested_at": requested_at,
-    }
+
+def decide_approval(
+    approval_id: int,
+    decision: str,
+    decided_by: str = "approver",
+    decision_notes: str = "",
+    db_path: Path = DEFAULT_DB_PATH,
+) -> Dict[str, Any]:
+    init_db(db_path)
+    req_id = int(approval_id)
+    dec_clean = str(decision).strip().upper()
+    if dec_clean not in (APPROVAL_APPROVED, APPROVAL_REJECTED):
+        raise ValueError("decision must be APPROVED or REJECTED.")
+    actor = str(decided_by).strip() or "approver"
+    notes = str(decision_notes).strip()
+    now = _now_iso()
+
+    with get_connection(db_path) as conn:
+        req = conn.execute(
+            "SELECT * FROM approval_requests WHERE id = ?", (req_id,)
+        ).fetchone()
+        if req is None:
+            raise ValueError(f"Approval request #{req_id} not found.")
+        inv_num = str(req["invoice_number"])
+
+        with conn:
+            conn.execute(
+                """
+                UPDATE approval_requests
+                SET status = ?, decided_by = ?, decision_notes = ?, decided_at = ?
+                WHERE id = ?
+                """,
+                (dec_clean, actor, notes, now, req_id),
+            )
+            if dec_clean == APPROVAL_APPROVED:
+                aud = conn.execute(
+                    "SELECT status FROM audit_results WHERE invoice_number = ?", (inv_num,)
+                ).fetchone()
+                if aud is not None:
+                    prev_st = str(aud["status"])
+                    reason_txt = f"[APPROVAL #{req_id} by {actor}] {notes or 'Approved'}"
+                    conn.execute(
+                        """
+                        UPDATE audit_results
+                        SET status = ?, reason = ?, audited_at = ?
+                        WHERE invoice_number = ?
+                        """,
+                        (STATUS_APPROVED, reason_txt, now, inv_num),
+                    )
+                    _record_audit_history(
+                        conn,
+                        invoice_number=inv_num,
+                        previous_status=prev_st,
+                        new_status=STATUS_APPROVED,
+                        actor=actor,
+                        reason=reason_txt,
+                        changed_at=now,
+                    )
+
+            updated = conn.execute(
+                "SELECT * FROM approval_requests WHERE id = ?", (req_id,)
+            ).fetchone()
+    return dict(updated)
 
 
 def list_approval_requests(
-    status: Optional[str] = None,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    status: Optional[str] = None, db_path: Path = DEFAULT_DB_PATH
 ) -> List[Dict[str, Any]]:
-    """Fetch approval workflow requests optionally filtered by status."""
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
+    with get_connection(db_path) as conn:
         if status and status.strip():
             rows = conn.execute(
-                "SELECT * FROM approval_requests WHERE status = ? ORDER BY id DESC",
+                """
+                SELECT * FROM approval_requests
+                WHERE status = ?
+                ORDER BY id DESC
+                """,
                 (status.strip().upper(),),
             ).fetchall()
         else:
@@ -1081,58 +1212,11 @@ def list_approval_requests(
     return [dict(r) for r in rows]
 
 
-def decide_approval(
-    approval_id: int,
-    decision: str,
-    decided_by: str = "approver",
-    decision_notes: str = "",
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
-) -> Dict[str, Any]:
-    """Approve or reject a pending approval request and sync audit status/history."""
-    norm_dec = decision.strip().upper()
-    if norm_dec not in {APPROVAL_APPROVED, APPROVAL_REJECTED}:
-        raise ValueError("decision must be 'APPROVED' or 'REJECTED'.")
-
-    init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        req_row = conn.execute(
-            "SELECT * FROM approval_requests WHERE id = ?",
-            (int(approval_id),),
-        ).fetchone()
-        if req_row is None:
-            raise ValueError(f"Approval request #{approval_id} not found.")
-
-        decided_at = _utc_now_iso()
-        clean_actor = decided_by.strip() or "approver"
-        clean_notes = decision_notes.strip()
-        target_audit_status = (
-            STATUS_APPROVED if norm_dec == APPROVAL_APPROVED else STATUS_REJECTED_OVERBILLED
-        )
-
-        with conn:
-            conn.execute(
-                """
-                UPDATE approval_requests
-                SET status = ?, decision_notes = ?, decided_by = ?, decided_at = ?
-                WHERE id = ?
-                """,
-                (norm_dec, clean_notes, clean_actor, decided_at, int(approval_id)),
-            )
-
-        override_audit_status(
-            invoice_number=str(req_row["invoice_number"]),
-            new_status=target_audit_status,
-            override_reason=clean_notes or f"Workflow {norm_dec} on approval #{approval_id}",
-            actor=clean_actor,
-            db_path=db_path,
-        )
-
-        updated = conn.execute(
-            "SELECT * FROM approval_requests WHERE id = ?",
-            (int(approval_id),),
-        ).fetchone()
-
-    return dict(updated)
+def compute_webhook_signature(payload_json: str, secret: str) -> str:
+    digest = hmac.new(
+        secret.encode("utf-8"), payload_json.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return f"sha256={digest}"
 
 
 def dispatch_webhook_event(
@@ -1141,691 +1225,181 @@ def dispatch_webhook_event(
     webhook_url: Optional[str] = None,
     signing_secret: Optional[str] = None,
     max_retries: int = 3,
-    timeout_sec: float = 3.0,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    db_path: Path = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
-    """Build and log (and optionally POST with HMAC signature) a webhook payload."""
-    if max_retries < 0:
-        raise ValueError("max_retries cannot be negative.")
-
-    clean_inv = invoice_number.strip()
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        audit_row = conn.execute(
-            """
-            SELECT * FROM audit_results
-            WHERE invoice_number = ?
-            ORDER BY id DESC LIMIT 1
-            """,
-            (clean_inv,),
-        ).fetchone()
-        if audit_row is None:
-            raise ValueError(f"No audit result found for invoice '{invoice_number}'.")
+    inv_num = str(invoice_number).strip()
+    ev_type = str(event_type).strip() or "invoice.approved"
+    clean_url = validate_webhook_url(webhook_url)
+    now = _now_iso()
 
-    payload = {
-        "event": event_type,
-        "invoice_number": audit_row["invoice_number"],
-        "po_number": audit_row["po_number"],
-        "vendor_name": audit_row["vendor_name"],
-        "status": audit_row["status"],
-        "currency": audit_row["currency"],
-        "net_amount_base": audit_row["net_amount_base"],
-        "tax_amount_base": audit_row["tax_amount_base"],
-        "gross_amount_base": audit_row["gross_amount_base"],
-        "risk_score": audit_row["risk_score"],
-        "timestamp": _utc_now_iso(),
+    with get_connection(db_path) as conn:
+        aud = conn.execute(
+            "SELECT * FROM audit_results WHERE invoice_number = ?", (inv_num,)
+        ).fetchone()
+        if aud is None:
+            raise ValueError(f"Audit result for invoice '{inv_num}' not found.")
+
+    payload_obj = {
+        "event": ev_type,
+        "invoice_number": inv_num,
+        "po_number": str(aud["po_number"]),
+        "status": str(aud["status"]),
+        "risk_score": float(aud["risk_score"] or 0.0),
+        "timestamp": now,
     }
-    payload_json = json.dumps(payload)
-    signature_hmac = (
-        compute_webhook_signature(payload_json, signing_secret.strip())
-        if signing_secret and signing_secret.strip()
-        else None
-    )
-    delivered_at = _utc_now_iso()
-    clean_url = webhook_url.strip() if webhook_url and webhook_url.strip() else None
+    payload_str = json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":"))
+    sig = compute_webhook_signature(payload_str, signing_secret) if signing_secret else None
 
     delivery_status = "RECORDED_DRY_RUN"
-    http_status: Optional[int] = None
-    response_body = "Logged locally without external dispatch."
+    response_code: Optional[int] = None
+    last_error: Optional[str] = None
 
     if clean_url:
-        headers = {"Content-Type": "application/json"}
-        if signature_hmac:
-            headers["X-Signature"] = signature_hmac
-        req = url_request.Request(
-            clean_url,
-            data=payload_json.encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
+        headers = {
+            "Content-Type": "application/json",
+            "X-ProcureMatch-Event": ev_type,
+        }
+        if sig:
+            headers["X-Signature"] = sig
+        req = Request(clean_url, data=payload_str.encode("utf-8"), headers=headers, method="POST")
         try:
-            with closing(url_request.urlopen(req, timeout=timeout_sec)) as resp:
-                http_status = int(resp.getcode())
-                response_body = resp.read().decode("utf-8", errors="replace")[:500]
-                delivery_status = "DELIVERED" if 200 <= http_status < 300 else "FAILED"
-        except url_error.URLError as exc:
+            with urlopen(req, timeout=5) as resp:
+                response_code = int(getattr(resp, "status", 200))
+                delivery_status = "DELIVERED" if 200 <= response_code < 300 else "FAILED"
+        except (HTTPError, URLError, OSError) as exc:
             delivery_status = "FAILED"
-            response_body = str(exc)[:500]
+            last_error = str(exc)
 
-    with closing(get_connection(db_path)) as conn:
+    with get_connection(db_path) as conn:
         with conn:
-            cursor = conn.execute(
+            cur = conn.execute(
                 """
                 INSERT INTO webhook_deliveries (
-                    invoice_number, po_number, event_type, target_url,
-                    payload_json, signature_hmac, delivery_status, http_status,
-                    response_body, retry_count, max_retries, delivered_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    invoice_number, event_type, target_url, payload_json, signature_hmac,
+                    delivery_status, response_code, retry_count, max_retries, last_error,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
                 """,
                 (
-                    audit_row["invoice_number"],
-                    audit_row["po_number"],
-                    event_type,
+                    inv_num,
+                    ev_type,
                     clean_url,
-                    payload_json,
-                    signature_hmac,
+                    payload_str,
+                    sig,
                     delivery_status,
-                    http_status,
-                    response_body,
+                    response_code,
                     int(max_retries),
-                    delivered_at,
+                    last_error,
+                    now,
+                    now,
                 ),
             )
-            delivery_id = cursor.lastrowid
-
-    return {
-        "id": delivery_id,
-        "invoice_number": audit_row["invoice_number"],
-        "po_number": audit_row["po_number"],
-        "event_type": event_type,
-        "target_url": clean_url,
-        "signature_hmac": signature_hmac,
-        "delivery_status": delivery_status,
-        "http_status": http_status,
-        "response_body": response_body,
-        "retry_count": 0,
-        "max_retries": int(max_retries),
-        "payload": payload,
-        "delivered_at": delivered_at,
-    }
+            row = conn.execute(
+                "SELECT * FROM webhook_deliveries WHERE id = ?", (cur.lastrowid,)
+            ).fetchone()
+    return dict(row)
 
 
 def retry_webhook_event(
     delivery_id: int,
     webhook_url: Optional[str] = None,
     signing_secret: Optional[str] = None,
-    timeout_sec: float = 3.0,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    db_path: Path = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
-    """Retry a previously recorded webhook delivery up to max_retries."""
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
+    d_id = int(delivery_id)
+    now = _now_iso()
+
+    with get_connection(db_path) as conn:
         row = conn.execute(
-            "SELECT * FROM webhook_deliveries WHERE id = ?",
-            (int(delivery_id),),
+            "SELECT * FROM webhook_deliveries WHERE id = ?", (d_id,)
         ).fetchone()
         if row is None:
-            raise ValueError(f"Webhook delivery #{delivery_id} not found.")
+            raise ValueError(f"Webhook delivery #{d_id} not found.")
 
-        current_retries = int(row["retry_count"] or 0)
-        max_retries = int(row["max_retries"] or 3)
-        if current_retries >= max_retries:
-            raise ValueError(f"Webhook delivery #{delivery_id} reached max_retries ({max_retries}).")
+        retry_count = int(row["retry_count"]) + 1
+        max_retries = int(row["max_retries"])
+        if retry_count > max_retries:
+            raise ValueError(f"Webhook delivery #{d_id} exceeded max_retries ({max_retries}).")
 
-        next_retry = current_retries + 1
-        target_url = (
-            webhook_url.strip() if webhook_url and webhook_url.strip() else row["target_url"]
-        )
+        target_url = validate_webhook_url(webhook_url or row["target_url"])
         payload_str = str(row["payload_json"])
-        sig_val = (
-            compute_webhook_signature(payload_str, signing_secret.strip())
-            if signing_secret and signing_secret.strip()
-            else row["signature_hmac"]
-        )
-        delivered_at = _utc_now_iso()
+        secret = signing_secret or None
+        sig = compute_webhook_signature(payload_str, secret) if secret else row["signature_hmac"]
+
+        delivery_status = "RECORDED_DRY_RUN"
+        response_code: Optional[int] = None
+        last_error: Optional[str] = None
 
         if target_url:
-            headers = {"Content-Type": "application/json"}
-            if sig_val:
-                headers["X-Signature"] = str(sig_val)
-            req = url_request.Request(
-                target_url,
-                data=payload_str.encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
+            headers = {
+                "Content-Type": "application/json",
+                "X-ProcureMatch-Event": str(row["event_type"]),
+            }
+            if sig:
+                headers["X-Signature"] = str(sig)
+            req = Request(target_url, data=payload_str.encode("utf-8"), headers=headers, method="POST")
             try:
-                with closing(url_request.urlopen(req, timeout=timeout_sec)) as resp:
-                    http_status: Optional[int] = int(resp.getcode())
-                    response_body = resp.read().decode("utf-8", errors="replace")[:500]
-                    delivery_status = "DELIVERED" if 200 <= http_status < 300 else "FAILED"
-            except url_error.URLError as exc:
-                http_status = None
+                with urlopen(req, timeout=5) as resp:
+                    response_code = int(getattr(resp, "status", 200))
+                    delivery_status = "DELIVERED" if 200 <= response_code < 300 else "FAILED"
+            except (HTTPError, URLError, OSError) as exc:
                 delivery_status = "FAILED"
-                response_body = str(exc)[:500]
-        else:
-            http_status = None
-            delivery_status = "RECORDED_DRY_RUN"
-            response_body = f"Retry #{next_retry} logged in dry-run mode."
+                last_error = str(exc)
 
         with conn:
             conn.execute(
                 """
                 UPDATE webhook_deliveries
                 SET target_url = ?, signature_hmac = ?, delivery_status = ?,
-                    http_status = ?, response_body = ?, retry_count = ?, delivered_at = ?
+                    response_code = ?, retry_count = ?, last_error = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     target_url,
-                    sig_val,
+                    sig,
                     delivery_status,
-                    http_status,
-                    response_body,
-                    next_retry,
-                    delivered_at,
-                    int(delivery_id),
+                    response_code,
+                    retry_count,
+                    last_error,
+                    now,
+                    d_id,
                 ),
             )
-        updated = conn.execute(
-            "SELECT * FROM webhook_deliveries WHERE id = ?",
-            (int(delivery_id),),
-        ).fetchone()
-
+            updated = conn.execute(
+                "SELECT * FROM webhook_deliveries WHERE id = ?", (d_id,)
+            ).fetchone()
     return dict(updated)
-
-
-def run_three_way_match(
-    invoice_number: str,
-    price_tolerance_pct: float = 0.0,
-    replace_existing: bool = True,
-    actor: str = "system",
-    webhook_url: Optional[str] = None,
-    signing_secret: Optional[str] = None,
-    auto_approval_risk_threshold: Optional[float] = None,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
-) -> Dict[str, Any]:
-    """Run 3-way matching for a single vendor invoice, save result, and append audit history."""
-    if price_tolerance_pct < 0:
-        raise ValueError("price_tolerance_pct cannot be negative.")
-
-    clean_inv = invoice_number.strip()
-    init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        inv_row = conn.execute(
-            "SELECT * FROM vendor_invoices WHERE invoice_number = ?",
-            (clean_inv,),
-        ).fetchone()
-        if inv_row is None:
-            raise ValueError(f"Invoice '{invoice_number}' not found.")
-
-        po_row = conn.execute(
-            "SELECT * FROM purchase_orders WHERE po_number = ?",
-            (inv_row["po_number"],),
-        ).fetchone()
-        if po_row is None:
-            raise ValueError(f"Linked PO '{inv_row['po_number']}' not found.")
-
-        gr_row = conn.execute(
-            """
-            SELECT COALESCE(SUM(received_qty), 0) AS total_received
-            FROM goods_receipts
-            WHERE po_number = ?
-            """,
-            (inv_row["po_number"],),
-        ).fetchone()
-
-        memo_row = conn.execute(
-            """
-            SELECT COALESCE(SUM(returned_qty), 0) AS total_returned
-            FROM credit_memos
-            WHERE po_number = ?
-              AND (invoice_number IS NULL OR invoice_number = ?)
-            """,
-            (inv_row["po_number"], clean_inv),
-        ).fetchone()
-
-        cum_row = conn.execute(
-            """
-            SELECT COALESCE(SUM(billed_qty), 0) AS cumulative_billed
-            FROM vendor_invoices
-            WHERE po_number = ?
-              AND (
-                  invoice_date < ?
-                  OR (invoice_date = ? AND invoice_number <= ?)
-              )
-            """,
-            (
-                inv_row["po_number"],
-                inv_row["invoice_date"],
-                inv_row["invoice_date"],
-                clean_inv,
-            ),
-        ).fetchone()
-
-        dupe_row = conn.execute(
-            """
-            SELECT COUNT(*) AS match_group_count
-            FROM vendor_invoices
-            WHERE po_number = ?
-              AND vendor_name = ?
-              AND billed_qty = ?
-              AND billed_unit_price = ?
-            """,
-            (
-                inv_row["po_number"],
-                inv_row["vendor_name"],
-                inv_row["billed_qty"],
-                inv_row["billed_unit_price"],
-            ),
-        ).fetchone()
-
-        prev_audit = conn.execute(
-            """
-            SELECT status FROM audit_results
-            WHERE invoice_number = ?
-            ORDER BY id DESC LIMIT 1
-            """,
-            (clean_inv,),
-        ).fetchone()
-        previous_status = str(prev_audit["status"]) if prev_audit else None
-
-        ordered_qty = int(po_row["ordered_qty"])
-        received_qty = int(gr_row["total_received"])
-        returned_qty = int(memo_row["total_returned"])
-        effective_received_qty = max(0, received_qty - returned_qty)
-        billed_qty = int(inv_row["billed_qty"])
-        cumulative_billed_qty = int(cum_row["cumulative_billed"])
-        po_unit_price = float(po_row["unit_price"])
-        billed_unit_price = float(inv_row["billed_unit_price"])
-        currency = str(po_row["currency"] or "IDR").upper()
-        tax_rate_pct = float(po_row["tax_rate_pct"] or 0.0)
-        fx_rate_to_base = float(po_row["fx_rate_to_base"] or 1.0)
-
-        totals = compute_tax_and_fx_totals(
-            billed_qty=billed_qty,
-            billed_unit_price=billed_unit_price,
-            tax_rate_pct=tax_rate_pct,
-            fx_rate_to_base=fx_rate_to_base,
-        )
-        effective_tolerance_pct = get_effective_tolerance_pct(
-            item_code=str(po_row["item_code"]),
-            currency=currency,
-            invoice_amount=totals["gross_amount_base"],
-            default_tolerance_pct=price_tolerance_pct,
-            db_path=db_path,
-        )
-        is_duplicate = int(dupe_row["match_group_count"]) > 1
-        vendor_mismatch = (
-            str(po_row["vendor_name"]).strip().lower()
-            != str(inv_row["vendor_name"]).strip().lower()
-        )
-
-        status, base_reason, variance_pct = _classify_match(
-            ordered_qty=ordered_qty,
-            received_qty=received_qty,
-            billed_qty=billed_qty,
-            cumulative_billed_qty=cumulative_billed_qty,
-            po_unit_price=po_unit_price,
-            billed_unit_price=billed_unit_price,
-            price_tolerance_pct=effective_tolerance_pct,
-            returned_qty=returned_qty,
-            is_duplicate=is_duplicate,
-        )
-
-        anomalies = detect_invoice_anomalies(clean_inv, db_path=db_path)
-        anomaly_flags_str = ", ".join(anomalies["flags"])
-
-        risk_points = 0.0
-        if status == STATUS_REJECTED_OVERBILLED:
-            risk_points += 45.0
-        elif status in {STATUS_HOLD_QTY_MISMATCH, STATUS_HOLD_PRICE_VARIANCE}:
-            risk_points += 25.0
-        if is_duplicate:
-            risk_points += 30.0
-        if anomalies["near_duplicate_invoices"]:
-            risk_points += 15.0
-        if anomalies["split_invoice_suspected"]:
-            risk_points += 10.0
-        if vendor_mismatch:
-            risk_points += 25.0
-        risk_score = min(100.0, round(risk_points, 2))
-
-        notes: List[str] = [base_reason]
-        if returned_qty > 0:
-            notes.append(f"Credit memo applied (-{returned_qty} qty).")
-        if is_duplicate:
-            notes.append("Duplicate invoice pattern detected.")
-        if anomalies["near_duplicate_invoices"]:
-            notes.append(
-                f"Near-duplicate invoice numbers: {', '.join(anomalies['near_duplicate_invoices'])}."
-            )
-        if anomalies["split_invoice_suspected"]:
-            notes.append("Potential split invoicing detected across PO.")
-        if vendor_mismatch:
-            notes.append(f"Vendor mismatch vs PO ({po_row['vendor_name']}).")
-        reason = " ".join(notes)
-
-        evaluated_at = _utc_now_iso()
-        with conn:
-            if replace_existing:
-                conn.execute(
-                    "DELETE FROM audit_results WHERE invoice_number = ?",
-                    (clean_inv,),
-                )
-
-            cursor = conn.execute(
-                """
-                INSERT INTO audit_results (
-                    invoice_number, po_number, vendor_name,
-                    ordered_qty, received_qty, billed_qty,
-                    po_unit_price, billed_unit_price, price_variance_pct,
-                    currency, tax_rate_pct, fx_rate_to_base,
-                    net_amount_base, tax_amount_base, gross_amount_base,
-                    risk_score, anomaly_flags,
-                    status, reason, evaluated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    inv_row["invoice_number"],
-                    inv_row["po_number"],
-                    inv_row["vendor_name"],
-                    ordered_qty,
-                    effective_received_qty,
-                    billed_qty,
-                    po_unit_price,
-                    billed_unit_price,
-                    variance_pct,
-                    currency,
-                    tax_rate_pct,
-                    fx_rate_to_base,
-                    totals["net_amount_base"],
-                    totals["tax_amount_base"],
-                    totals["gross_amount_base"],
-                    risk_score,
-                    anomaly_flags_str,
-                    status,
-                    reason,
-                    evaluated_at,
-                ),
-            )
-
-            conn.execute(
-                """
-                INSERT INTO audit_history (
-                    invoice_number, po_number, previous_status,
-                    new_status, reason, actor, changed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    inv_row["invoice_number"],
-                    inv_row["po_number"],
-                    previous_status,
-                    status,
-                    reason,
-                    actor.strip() or "system",
-                    evaluated_at,
-                ),
-            )
-            audit_id = cursor.lastrowid
-
-    approval_req: Optional[Dict[str, Any]] = None
-    if auto_approval_risk_threshold is not None and risk_score >= float(auto_approval_risk_threshold):
-        approval_req = request_approval(
-            invoice_number=clean_inv,
-            reason=f"Risk score {risk_score:.2f} >= threshold {float(auto_approval_risk_threshold):.2f}: {reason}",
-            db_path=db_path,
-        )
-
-    webhook_result: Optional[Dict[str, Any]] = None
-    if status == STATUS_APPROVED and webhook_url:
-        webhook_result = dispatch_webhook_event(
-            invoice_number=clean_inv,
-            event_type="invoice.approved",
-            webhook_url=webhook_url,
-            signing_secret=signing_secret,
-            db_path=db_path,
-        )
-
-    return {
-        "id": audit_id,
-        "invoice_number": inv_row["invoice_number"],
-        "po_number": inv_row["po_number"],
-        "vendor_name": inv_row["vendor_name"],
-        "ordered_qty": ordered_qty,
-        "received_qty": effective_received_qty,
-        "raw_received_qty": received_qty,
-        "returned_qty": returned_qty,
-        "billed_qty": billed_qty,
-        "cumulative_billed_qty": cumulative_billed_qty,
-        "po_unit_price": po_unit_price,
-        "billed_unit_price": billed_unit_price,
-        "effective_tolerance_pct": effective_tolerance_pct,
-        "price_variance_pct": variance_pct,
-        "currency": currency,
-        "tax_rate_pct": tax_rate_pct,
-        "fx_rate_to_base": fx_rate_to_base,
-        "net_amount_base": totals["net_amount_base"],
-        "tax_amount_base": totals["tax_amount_base"],
-        "gross_amount_base": totals["gross_amount_base"],
-        "risk_score": risk_score,
-        "anomaly_flags": anomalies["flags"],
-        "is_duplicate": is_duplicate,
-        "vendor_mismatch": vendor_mismatch,
-        "status": status,
-        "reason": reason,
-        "evaluated_at": evaluated_at,
-        "approval_request": approval_req,
-        "webhook": webhook_result,
-    }
-
-
-def override_audit_status(
-    invoice_number: str,
-    new_status: str,
-    override_reason: str,
-    actor: str = "auditor",
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
-) -> Dict[str, Any]:
-    """Manually override an evaluated invoice status with justification and audit trail."""
-    clean_inv = invoice_number.strip()
-    normalized_status = new_status.strip().upper()
-    if normalized_status not in VALID_STATUSES:
-        raise ValueError(f"Invalid target status: '{new_status}'.")
-    if not override_reason or not override_reason.strip():
-        raise ValueError("override_reason is required for manual exception override.")
-
-    init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        row = conn.execute(
-            """
-            SELECT * FROM audit_results
-            WHERE invoice_number = ?
-            ORDER BY id DESC LIMIT 1
-            """,
-            (clean_inv,),
-        ).fetchone()
-        if row is None:
-            raise ValueError(f"No audit result found for invoice '{invoice_number}'.")
-
-        previous_status = str(row["status"])
-        clean_reason = override_reason.strip()
-        clean_actor = actor.strip() or "auditor"
-        changed_at = _utc_now_iso()
-        combined_reason = f"{row['reason']} [Override by {clean_actor}: {clean_reason}]"
-
-        with conn:
-            conn.execute(
-                """
-                UPDATE audit_results
-                SET status = ?,
-                    reason = ?,
-                    override_status = ?,
-                    override_reason = ?,
-                    overridden_by = ?,
-                    overridden_at = ?
-                WHERE id = ?
-                """,
-                (
-                    normalized_status,
-                    combined_reason,
-                    normalized_status,
-                    clean_reason,
-                    clean_actor,
-                    changed_at,
-                    row["id"],
-                ),
-            )
-            conn.execute(
-                """
-                INSERT INTO audit_history (
-                    invoice_number, po_number, previous_status,
-                    new_status, reason, actor, changed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    clean_inv,
-                    row["po_number"],
-                    previous_status,
-                    normalized_status,
-                    f"Manual override: {clean_reason}",
-                    clean_actor,
-                    changed_at,
-                ),
-            )
-        updated = conn.execute(
-            "SELECT * FROM audit_results WHERE id = ?",
-            (row["id"],),
-        ).fetchone()
-
-    return dict(updated)
-
-
-def match_all_invoices(
-    price_tolerance_pct: float = 0.0,
-    replace_existing: bool = True,
-    actor: str = "system",
-    webhook_url: Optional[str] = None,
-    signing_secret: Optional[str] = None,
-    auto_approval_risk_threshold: Optional[float] = None,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
-) -> List[Dict[str, Any]]:
-    """Run 3-way matching across all recorded vendor invoices."""
-    if price_tolerance_pct < 0:
-        raise ValueError("price_tolerance_pct cannot be negative.")
-
-    init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        rows = conn.execute(
-            "SELECT invoice_number FROM vendor_invoices ORDER BY invoice_date, invoice_number"
-        ).fetchall()
-
-    results: List[Dict[str, Any]] = []
-    for row in rows:
-        results.append(
-            run_three_way_match(
-                invoice_number=row["invoice_number"],
-                price_tolerance_pct=price_tolerance_pct,
-                replace_existing=replace_existing,
-                actor=actor,
-                webhook_url=webhook_url,
-                signing_secret=signing_secret,
-                auto_approval_risk_threshold=auto_approval_risk_threshold,
-                db_path=db_path,
-            )
-        )
-    return results
-
-
-def get_audit_history(
-    invoice_number: Optional[str] = None,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
-) -> List[Dict[str, Any]]:
-    """Fetch immutable audit status transition history."""
-    init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        if invoice_number and invoice_number.strip():
-            rows = conn.execute(
-                """
-                SELECT * FROM audit_history
-                WHERE invoice_number = ?
-                ORDER BY id ASC
-                """,
-                (invoice_number.strip(),),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM audit_history ORDER BY id DESC"
-            ).fetchall()
-    return [dict(row) for row in rows]
-
-
-def get_vendor_risk_scores(
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
-) -> List[Dict[str, Any]]:
-    """Calculate vendor risk score and risk tier based on evaluated audit results."""
-    init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        rows = conn.execute(
-            """
-            SELECT
-                vendor_name,
-                COUNT(*) AS total_invoices,
-                SUM(CASE WHEN status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_count,
-                SUM(CASE WHEN status = 'REJECTED_OVERBILLED' THEN 1 ELSE 0 END) AS rejected_count,
-                SUM(CASE WHEN status IN ('HOLD_QTY_MISMATCH', 'HOLD_PRICE_VARIANCE') THEN 1 ELSE 0 END) AS hold_count,
-                ROUND(AVG(risk_score), 2) AS avg_risk_score,
-                ROUND(MAX(risk_score), 2) AS max_risk_score,
-                ROUND(SUM(gross_amount_base), 2) AS total_gross_amount_base
-            FROM audit_results
-            GROUP BY vendor_name
-            ORDER BY avg_risk_score DESC, vendor_name ASC
-            """
-        ).fetchall()
-
-    result: List[Dict[str, Any]] = []
-    for r in rows:
-        d = dict(r)
-        avg_score = float(d.get("avg_risk_score") or 0.0)
-        if avg_score >= 60.0:
-            tier = "HIGH"
-        elif avg_score >= 25.0:
-            tier = "MEDIUM"
-        else:
-            tier = "LOW"
-        d["risk_tier"] = tier
-        result.append(d)
-    return result
 
 
 def list_audit_results(
-    status: Optional[str] = None,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    status: Optional[str] = None, db_path: Path = DEFAULT_DB_PATH
 ) -> List[Dict[str, Any]]:
-    """Fetch audit results optionally filtered by status."""
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
-        if status:
-            normalized = status.strip().upper()
-            if normalized not in VALID_STATUSES:
-                raise ValueError(f"Invalid status filter: '{status}'.")
+    with get_connection(db_path) as conn:
+        if status and status.strip():
+            st = status.strip().upper()
+            if st not in VALID_STATUSES:
+                raise ValueError(f"Unsupported status filter '{st}'.")
             rows = conn.execute(
-                "SELECT * FROM audit_results WHERE status = ? ORDER BY id DESC",
-                (normalized,),
+                """
+                SELECT * FROM audit_results
+                WHERE status = ?
+                ORDER BY id DESC
+                """,
+                (st,),
             ).fetchall()
         else:
             rows = conn.execute(
                 "SELECT * FROM audit_results ORDER BY id DESC"
             ).fetchall()
-    return [dict(row) for row in rows]
+    return [dict(r) for r in rows]
 
 
-def get_vendor_summary(
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
-) -> List[Dict[str, Any]]:
-    """Aggregate match counts and billed totals per vendor."""
+def get_vendor_summary(db_path: Path = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
     init_db(db_path)
-    with closing(get_connection(db_path)) as conn:
+    with get_connection(db_path) as conn:
         rows = conn.execute(
             """
             SELECT
@@ -1835,31 +1409,72 @@ def get_vendor_summary(
                 SUM(CASE WHEN status = 'HOLD_QTY_MISMATCH' THEN 1 ELSE 0 END) AS hold_qty_count,
                 SUM(CASE WHEN status = 'HOLD_PRICE_VARIANCE' THEN 1 ELSE 0 END) AS hold_price_count,
                 SUM(CASE WHEN status = 'REJECTED_OVERBILLED' THEN 1 ELSE 0 END) AS rejected_count,
-                ROUND(SUM(billed_qty * billed_unit_price), 2) AS total_billed_amount
+                COALESCE(SUM(billed_qty * billed_unit_price), 0) AS total_billed_amount,
+                COALESCE(SUM(COALESCE(gross_amount_base, billed_qty * billed_unit_price)), 0) AS total_gross_base
             FROM audit_results
             GROUP BY vendor_name
-            ORDER BY vendor_name
+            ORDER BY vendor_name ASC
             """
         ).fetchall()
-    return [dict(row) for row in rows]
+    return [dict(r) for r in rows]
+
+
+def get_vendor_risk_scores(db_path: Path = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                vendor_name,
+                COUNT(*) AS total_invoices,
+                COALESCE(AVG(risk_score), 0) AS avg_risk_score,
+                COALESCE(MAX(risk_score), 0) AS max_risk_score
+            FROM audit_results
+            GROUP BY vendor_name
+            ORDER BY avg_risk_score DESC, vendor_name ASC
+            """
+        ).fetchall()
+
+    results: List[Dict[str, Any]] = []
+    for r in rows:
+        avg_score = _round_2(Decimal(str(r["avg_risk_score"])))
+        if avg_score >= 60:
+            tier = "HIGH"
+        elif avg_score >= 25:
+            tier = "MEDIUM"
+        else:
+            tier = "LOW"
+        results.append(
+            {
+                "vendor_name": str(r["vendor_name"]),
+                "total_invoices": int(r["total_invoices"]),
+                "avg_risk_score": avg_score,
+                "max_risk_score": _round_2(Decimal(str(r["max_risk_score"]))),
+                "risk_tier": tier,
+            }
+        )
+    return results
 
 
 def export_discrepancies_csv(
-    output_path: Union[str, Path],
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    output_path: str | Path, db_path: Path = DEFAULT_DB_PATH
 ) -> Path:
-    """Export all non-APPROVED audit results to a CSV file."""
     init_db(db_path)
-    target = Path(output_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
 
-    with closing(get_connection(db_path)) as conn:
+    with get_connection(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT * FROM audit_results
-            WHERE status != 'APPROVED'
+            SELECT
+                id, invoice_number, po_number, vendor_name, ordered_qty, received_qty,
+                billed_qty, po_unit_price, billed_unit_price, price_variance_pct,
+                risk_score, status, reason, audited_at
+            FROM audit_results
+            WHERE status != ?
             ORDER BY id ASC
-            """
+            """,
+            (STATUS_APPROVED,),
         ).fetchall()
 
     fieldnames = [
@@ -1873,150 +1488,116 @@ def export_discrepancies_csv(
         "po_unit_price",
         "billed_unit_price",
         "price_variance_pct",
-        "currency",
-        "tax_rate_pct",
-        "fx_rate_to_base",
-        "net_amount_base",
-        "tax_amount_base",
-        "gross_amount_base",
         "risk_score",
-        "anomaly_flags",
         "status",
         "reason",
-        "override_status",
-        "override_reason",
-        "overridden_by",
-        "overridden_at",
-        "evaluated_at",
+        "audited_at",
     ]
-
-    with target.open("w", newline="", encoding="utf-8") as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=fieldnames, extrasaction="ignore")
+    with out.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
-        for row in rows:
-            writer.writerow(dict(row))
-
-    return target
+        for r in rows:
+            writer.writerow({k: r[k] for k in fieldnames})
+    return out
 
 
 def export_vendor_risk_report_csv(
-    output_path: Union[str, Path],
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    output_path: str | Path, db_path: Path = DEFAULT_DB_PATH
 ) -> Path:
-    """Export vendor risk scores and tiers to a CSV report."""
-    target = Path(output_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    rows = get_vendor_risk_scores(db_path=db_path)
-
-    fieldnames = [
-        "vendor_name",
-        "total_invoices",
-        "approved_count",
-        "hold_count",
-        "rejected_count",
-        "avg_risk_score",
-        "max_risk_score",
-        "risk_tier",
-        "total_gross_amount_base",
-    ]
-    with target.open("w", newline="", encoding="utf-8") as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=fieldnames, extrasaction="ignore")
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    risks = get_vendor_risk_scores(db_path=db_path)
+    fieldnames = ["vendor_name", "total_invoices", "avg_risk_score", "max_risk_score", "risk_tier"]
+    with out.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
-        for row in rows:
+        for row in risks:
             writer.writerow(row)
-    return target
+    return out
 
 
 def export_audit_trail_csv(
-    output_path: Union[str, Path],
+    output_path: str | Path,
     invoice_number: Optional[str] = None,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    db_path: Path = DEFAULT_DB_PATH,
 ) -> Path:
-    """Export immutable audit status history to a CSV report."""
-    target = Path(output_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    rows = get_audit_history(invoice_number=invoice_number, db_path=db_path)
-
-    fieldnames = [
-        "id",
-        "invoice_number",
-        "po_number",
-        "previous_status",
-        "new_status",
-        "reason",
-        "actor",
-        "changed_at",
-    ]
-    with target.open("w", newline="", encoding="utf-8") as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=fieldnames, extrasaction="ignore")
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    history = get_audit_history(invoice_number=invoice_number, db_path=db_path)
+    fieldnames = ["id", "invoice_number", "previous_status", "new_status", "actor", "reason", "changed_at"]
+    with out.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
-    return target
+        for row in history:
+            writer.writerow({k: row[k] for k in fieldnames})
+    return out
 
 
 def import_records_csv(
     record_type: str,
     csv_content: str,
-    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+    db_path: Path = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
-    """Import PO, GR, or Invoice rows from CSV text and return summary counts."""
-    normalized_type = record_type.strip().lower()
-    if normalized_type not in {"pos", "grs", "invoices"}:
-        raise ValueError(
-            "Invalid record_type. Expected one of: 'pos', 'grs', 'invoices'."
-        )
+    init_db(db_path)
+    rtype = str(record_type).strip().lower()
+    if rtype not in ("pos", "grs", "invoices"):
+        raise ValueError("record_type must be one of: pos, grs, invoices.")
 
     reader = csv.DictReader(csv_content.splitlines())
     if not reader.fieldnames:
-        raise ValueError("CSV file is empty or missing a header row.")
+        raise ValueError("CSV content is empty or missing headers.")
 
     imported = 0
+    failed = 0
     errors: List[Dict[str, Any]] = []
 
-    for idx, raw_row in enumerate(reader, start=2):
-        row = {
-            (k.strip().lower() if k else ""): (v.strip() if isinstance(v, str) else "")
-            for k, v in raw_row.items()
+    for idx, row in enumerate(reader, start=2):
+        cleaned = {
+            str(k).strip(): (str(v).strip() if v is not None else "")
+            for k, v in row.items()
+            if k is not None
         }
+        if not any(cleaned.values()):
+            continue
         try:
-            if normalized_type == "pos":
+            if rtype == "pos":
                 create_purchase_order(
-                    po_number=row["po_number"],
-                    vendor_name=row["vendor_name"],
-                    item_code=row["item_code"],
-                    ordered_qty=int(row["ordered_qty"]),
-                    unit_price=float(row["unit_price"]),
-                    currency=row.get("currency") or "IDR",
-                    tax_rate_pct=float(row["tax_rate_pct"]) if row.get("tax_rate_pct") else 0.0,
-                    fx_rate_to_base=float(row["fx_rate_to_base"]) if row.get("fx_rate_to_base") else 1.0,
+                    po_number=cleaned["po_number"],
+                    vendor_name=cleaned["vendor_name"],
+                    item_code=cleaned["item_code"],
+                    ordered_qty=int(cleaned["ordered_qty"]),
+                    unit_price=float(cleaned["unit_price"]),
+                    currency=cleaned.get("currency") or "IDR",
+                    tax_rate_pct=float(cleaned.get("tax_rate_pct") or 0.0),
+                    fx_rate_to_base=float(cleaned.get("fx_rate_to_base") or 1.0),
                     db_path=db_path,
                 )
-            elif normalized_type == "grs":
+            elif rtype == "grs":
                 record_goods_receipt(
-                    gr_number=row["gr_number"],
-                    po_number=row["po_number"],
-                    received_qty=int(row["received_qty"]),
-                    received_at=row.get("received_at") or None,
+                    gr_number=cleaned["gr_number"],
+                    po_number=cleaned["po_number"],
+                    received_qty=int(cleaned["received_qty"]),
+                    received_at=cleaned.get("received_at") or None,
                     db_path=db_path,
                 )
-            elif normalized_type == "invoices":
+            elif rtype == "invoices":
                 record_vendor_invoice(
-                    invoice_number=row["invoice_number"],
-                    po_number=row["po_number"],
-                    vendor_name=row["vendor_name"],
-                    billed_qty=int(row["billed_qty"]),
-                    billed_unit_price=float(row["billed_unit_price"]),
-                    invoice_date=row.get("invoice_date") or None,
+                    invoice_number=cleaned["invoice_number"],
+                    po_number=cleaned["po_number"],
+                    vendor_name=cleaned["vendor_name"],
+                    billed_qty=int(cleaned["billed_qty"]),
+                    billed_unit_price=float(cleaned["billed_unit_price"]),
+                    invoice_date=cleaned.get("invoice_date") or None,
                     db_path=db_path,
                 )
             imported += 1
         except Exception as exc:
+            failed += 1
             errors.append({"row": idx, "error": str(exc)})
 
     return {
-        "record_type": normalized_type,
+        "record_type": rtype,
         "imported": imported,
-        "failed": len(errors),
+        "failed": failed,
         "errors": errors,
     }

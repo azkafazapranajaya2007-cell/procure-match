@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import tempfile
 from typing import Any, Dict, Optional
@@ -14,6 +15,7 @@ from matching_engine import (
     add_gr_line_item,
     add_invoice_line_item,
     add_po_line_item,
+    add_tolerance_rule,
     create_purchase_order,
     decide_approval,
     dispatch_webhook_event,
@@ -28,6 +30,7 @@ from matching_engine import (
     import_records_csv,
     list_approval_requests,
     list_audit_results,
+    list_tolerance_rules,
     match_all_invoices,
     override_audit_status,
     record_credit_memo,
@@ -101,9 +104,81 @@ def _save_idempotent_response(
             )
 
 
-def seed_demo_data(db_path: Path, price_tolerance_pct: float = 1.0) -> Dict[str, Any]:
-    """Seed sample PO, GR, Invoice, and Duplicate records for quick testing."""
+def seed_demo_data(
+    db_path: Path, price_tolerance_pct: float = 1.0, mode: str = "standard"
+) -> Dict[str, Any]:
+    """Seed sample PO, GR, Invoice, Credit Memo, Multi-Line, and FX/Tax ERP records."""
     init_db(db_path)
+
+    if mode == "erp":
+        erp_pos = [
+            ("PO-ERP-USD", "Global Sensor Corp", "SEN-USD-1", 20, 120.0, "USD", 11.0, 16000.0),
+            ("PO-ERP-RET", "PT Baja Presisi", "STL-200", 50, 40000.0, "IDR", 11.0, 1.0),
+            ("PO-ERP-OVER", "CV Mandiri Logistik", "LOG-300", 30, 50000.0, "IDR", 11.0, 1.0),
+            ("PO-ERP-LINE", "PT Multi Komponen", "COMP-MIX", 15, 25000.0, "IDR", 11.0, 1.0),
+        ]
+        for args in erp_pos:
+            try:
+                create_purchase_order(*args, db_path=db_path)
+            except Exception:
+                pass
+
+        for gr_args in [
+            ("GR-ERP-USD", "PO-ERP-USD", 20),
+            ("GR-ERP-RET", "PO-ERP-RET", 50),
+            ("GR-ERP-OVER", "PO-ERP-OVER", 30),
+            ("GR-ERP-LINE", "PO-ERP-LINE", 15),
+        ]:
+            try:
+                record_goods_receipt(*gr_args, db_path=db_path)
+            except Exception:
+                pass
+
+        try:
+            record_credit_memo(
+                "CM-ERP-1",
+                "PO-ERP-RET",
+                5,
+                invoice_number="INV-ERP-RET",
+                reason="Defective steel batch return",
+                db_path=db_path,
+            )
+        except Exception:
+            pass
+
+        for inv_args in [
+            ("INV-ERP-USD", "PO-ERP-USD", "Global Sensor Corp", 20, 120.0),
+            ("INV-ERP-RET", "PO-ERP-RET", "PT Baja Presisi", 50, 40000.0),
+            ("INV-ERP-OVER", "PO-ERP-OVER", "CV Mandiri Logistik", 36, 50000.0),
+            ("INV-ERP-LINE", "PO-ERP-LINE", "PT Multi Komponen", 15, 25000.0),
+        ]:
+            try:
+                record_vendor_invoice(*inv_args, db_path=db_path)
+            except Exception:
+                pass
+
+        for l_no, itm, q, p in [
+            (1, "ITM-A", 10, 25000.0),
+            (2, "ITM-B", 5, 25000.0),
+        ]:
+            try:
+                add_po_line_item("PO-ERP-LINE", l_no, itm, q, p, tax_rate_pct=11.0, db_path=db_path)
+                add_gr_line_item("GR-ERP-LINE", l_no, itm, q, db_path=db_path)
+                add_invoice_line_item("INV-ERP-LINE", l_no, itm, q, p, db_path=db_path)
+            except Exception:
+                pass
+
+        matched = match_all_invoices(price_tolerance_pct=price_tolerance_pct, db_path=db_path)
+        line_eval = evaluate_invoice_lines(
+            "INV-ERP-LINE", price_tolerance_pct=price_tolerance_pct, db_path=db_path
+        )
+        return {
+            "seeded": True,
+            "mode": "erp",
+            "matched_count": len(matched),
+            "multiline_status": line_eval["overall_status"],
+            "multiline_gross_base": line_eval["gross_amount_base"],
+        }
 
     demo_pos = [
         ("PO-DEMO-1", "PT Nusantara Jaya", "SKU-101", 50, 20000, "IDR"),
@@ -143,7 +218,7 @@ def seed_demo_data(db_path: Path, price_tolerance_pct: float = 1.0) -> Dict[str,
             pass
 
     matched = match_all_invoices(price_tolerance_pct=price_tolerance_pct, db_path=db_path)
-    return {"seeded": True, "matched_count": len(matched)}
+    return {"seeded": True, "mode": "standard", "matched_count": len(matched)}
 
 
 DASHBOARD_HTML = """<!DOCTYPE html>
@@ -351,8 +426,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       overflow-y: auto;
     }
 
-    .inline-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 8px; align-items: center; }
+    .inline-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 8px; align-items: center; }
     .sub-label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+    .action-row { display: flex; gap: 6px; }
   </style>
 </head>
 <body>
@@ -391,7 +467,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <a href="/api/discrepancies.csv" download="discrepancies.csv"><button type="button">Export CSV</button></a>
           <a href="/api/reports/risks.csv" download="vendor_risks.csv"><button type="button">Risk CSV</button></a>
           <a href="/api/reports/history.csv" download="audit_history.csv"><button type="button">History CSV</button></a>
-          <button type="button" onclick="loadDemoData()">Load Demo</button>
+          <button type="button" onclick="loadDemoData('standard')">Load Demo</button>
+          <button type="button" onclick="loadDemoData('erp')">Load ERP Demo</button>
           <button type="button" onclick="refreshAll()">Refresh</button>
         </div>
       </div>
@@ -539,6 +616,64 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <input name="webhook_url" placeholder="Target URL (optional)" />
           <button type="submit">Dispatch Webhook</button>
         </form>
+        <div class="table-wrap table-scroll-y">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Invoice</th>
+                <th>Reason</th>
+                <th>Status</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="approvalBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="ops-grid">
+      <div class="panel">
+        <div class="panel-head"><h2>Tolerance Rules (Vendor / Item)</h2></div>
+        <form class="inline-form" onsubmit="submitToleranceRule(event)">
+          <input name="rule_name" placeholder="Rule Name" required />
+          <input name="vendor_name" placeholder="Vendor (optional)" />
+          <input name="item_code" placeholder="Item (optional)" />
+          <input name="tolerance_pct" type="number" step="0.1" min="0" placeholder="Tol %" required />
+          <button type="submit">Save Rule</button>
+        </form>
+        <div class="table-wrap table-scroll-y">
+          <table>
+            <thead>
+              <tr>
+                <th>Rule</th>
+                <th>Vendor</th>
+                <th>Item</th>
+                <th>Tol %</th>
+                <th>Prio</th>
+              </tr>
+            </thead>
+            <tbody id="rulesBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>Multi-Line Items &amp; Evaluate</h2></div>
+        <form class="inline-form" onsubmit="submitInvoiceLine(event)">
+          <input name="invoice_number" placeholder="Invoice #" required />
+          <input name="line_no" type="number" min="1" placeholder="Line #" required />
+          <input name="item_code" placeholder="Item Code" required />
+          <input name="billed_qty" type="number" min="1" placeholder="Qty" required />
+          <input name="billed_unit_price" type="number" step="0.01" min="0" placeholder="Price" required />
+          <button type="submit">Add Line</button>
+        </form>
+        <div class="inline-form">
+          <input id="evalInvInput" placeholder="Invoice # to evaluate lines" />
+          <button type="button" onclick="runEvaluateLines()">Evaluate Lines</button>
+        </div>
+        <div id="lineEvalOut" class="mono" style="color:var(--muted); font-size:12px;">No line evaluation run yet.</div>
       </div>
     </section>
 
@@ -639,14 +774,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       window.location.href = `/api/template.csv?type=${encodeURIComponent(t)}`;
     }
 
-    async function loadDemoData() {
+    async function loadDemoData(mode = "standard") {
       try {
         const tol = Number(document.getElementById("tolInput").value || 1.0);
         const res = await api("/api/demo", {
           method: "POST",
-          body: JSON.stringify({ price_tolerance_pct: tol })
+          body: JSON.stringify({ price_tolerance_pct: tol, mode })
         });
-        showBanner(`Demo data loaded (${res.matched_count} invoice(s) evaluated).`);
+        showBanner(`Demo (${res.mode}) loaded (${res.matched_count} invoice(s) evaluated).`);
         await refreshAll();
       } catch (err) { showBanner("Error: " + err.message, true); }
     }
@@ -750,6 +885,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       } catch (err) { showBanner("Error: " + err.message, true); }
     }
 
+    async function decideApprovalAction(approvalId, decision) {
+      try {
+        const updated = await api("/api/approvals", {
+          method: "POST",
+          body: JSON.stringify({ approval_id: approvalId, decision, decided_by: "dashboard_lead" })
+        });
+        showBanner(`Approval #${approvalId} -> ${updated.status}`);
+        await refreshAll();
+      } catch (err) { showBanner("Error: " + err.message, true); }
+    }
+
     async function submitWebhook(e) {
       e.preventDefault();
       try {
@@ -762,6 +908,45 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const wh = await api("/api/webhook", { method: "POST", body: JSON.stringify(payload) });
         e.target.reset();
         showBanner("Webhook #" + wh.id + " -> " + wh.delivery_status);
+      } catch (err) { showBanner("Error: " + err.message, true); }
+    }
+
+    async function submitToleranceRule(e) {
+      e.preventDefault();
+      try {
+        const d = formToObj(e.target);
+        d.tolerance_pct = Number(d.tolerance_pct);
+        await api("/api/tolerance-rules", { method: "POST", body: JSON.stringify(d) });
+        e.target.reset();
+        showBanner("Tolerance rule saved: " + d.rule_name);
+        await refreshAll();
+      } catch (err) { showBanner("Error: " + err.message, true); }
+    }
+
+    async function submitInvoiceLine(e) {
+      e.preventDefault();
+      try {
+        const d = formToObj(e.target);
+        d.line_no = Number(d.line_no);
+        d.billed_qty = Number(d.billed_qty);
+        d.billed_unit_price = Number(d.billed_unit_price);
+        await api("/api/invoice-lines", { method: "POST", body: JSON.stringify(d) });
+        document.getElementById("evalInvInput").value = d.invoice_number;
+        e.target.reset();
+        showBanner("Added line #" + d.line_no + " to " + d.invoice_number);
+      } catch (err) { showBanner("Error: " + err.message, true); }
+    }
+
+    async function runEvaluateLines() {
+      try {
+        const inv = (document.getElementById("evalInvInput").value || "").trim();
+        const tol = Number(document.getElementById("tolInput").value || 0);
+        const res = await api("/api/evaluate-lines", {
+          method: "POST",
+          body: JSON.stringify({ invoice_number: inv, price_tolerance_pct: tol })
+        });
+        document.getElementById("lineEvalOut").textContent =
+          `Invoice ${res.invoice_number}: status=${res.overall_status}, lines=${res.line_count}, gross_base=${res.gross_amount_base}`;
       } catch (err) { showBanner("Error: " + err.message, true); }
     }
 
@@ -838,6 +1023,47 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    async function loadApprovalsAndRules() {
+      const [approvals, rules] = await Promise.all([api("/api/approvals"), api("/api/tolerance-rules")]);
+      const aBody = document.getElementById("approvalBody");
+      if (!approvals.length) {
+        aBody.innerHTML = `<tr><td colspan="5" class="empty-cell">No approval requests yet.</td></tr>`;
+      } else {
+        aBody.innerHTML = approvals.slice(0, 6).map(a => `
+          <tr>
+            <td class="mono nowrap">#${a.id}</td>
+            <td class="mono nowrap">${a.invoice_number}</td>
+            <td class="reason-col">${a.requested_reason}</td>
+            <td class="mono nowrap">${a.status}</td>
+            <td class="nowrap">
+              ${a.status === "PENDING"
+                ? `<div class="action-row">
+                    <button type="button" class="mini-btn primary" onclick="decideApprovalAction(${a.id}, 'APPROVED')">Approve</button>
+                    <button type="button" class="mini-btn" onclick="decideApprovalAction(${a.id}, 'REJECTED')">Reject</button>
+                   </div>`
+                : `<span class="mono" style="color:var(--muted);">${a.decided_by || "-"}</span>`
+              }
+            </td>
+          </tr>
+        `).join("");
+      }
+
+      const rBody = document.getElementById("rulesBody");
+      if (!rules.length) {
+        rBody.innerHTML = `<tr><td colspan="5" class="empty-cell">No custom tolerance rules configured.</td></tr>`;
+      } else {
+        rBody.innerHTML = rules.map(r => `
+          <tr>
+            <td class="nowrap">${r.rule_name}</td>
+            <td class="nowrap">${r.vendor_name || "*"}</td>
+            <td class="mono nowrap">${r.item_code || "*"}</td>
+            <td class="mono nowrap">±${Number(r.tolerance_pct).toFixed(2)}%</td>
+            <td class="mono nowrap">${r.priority}</td>
+          </tr>
+        `).join("");
+      }
+    }
+
     async function loadVendors() {
       const [vendors, risks] = await Promise.all([api("/api/vendors"), api("/api/risks")]);
       const riskMap = {};
@@ -858,7 +1084,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <td class="mono nowrap">${Number(v.hold_qty_count) + Number(v.hold_price_count)}</td>
               <td class="mono nowrap">${v.rejected_count}</td>
               <td class="mono nowrap">${Number(rk.avg_risk_score).toFixed(0)} (${rk.risk_tier})</td>
-              <td class="mono nowrap">${Number(v.total_billed_amount).toLocaleString()}</td>
+              <td class="mono nowrap">${Number(v.total_gross_base || v.total_billed_amount).toLocaleString()}</td>
             </tr>
           `;
         }).join("");
@@ -900,7 +1126,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function refreshAll() {
-      await Promise.all([loadAudit(), loadVendors(), loadDupesAndHistory()]);
+      await Promise.all([loadAudit(), loadApprovalsAndRules(), loadVendors(), loadDupesAndHistory()]);
     }
 
     refreshAll();
@@ -910,14 +1136,24 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 """
 
 
-def create_handler(db_path: Path):
+def create_handler(db_path: Path, api_key: Optional[str] = None):
     init_db(db_path)
+    expected_key = api_key if api_key is not None else os.environ.get("PROCURE_MATCH_API_KEY")
 
     class ProcureMatchHandler(BaseHTTPRequestHandler):
         server_db_path = db_path
 
         def log_message(self, format: str, *args: Any) -> None:
             return
+
+        def _check_api_key(self) -> bool:
+            if not expected_key:
+                return True
+            provided = self.headers.get("X-API-Key", "")
+            if hmac.compare_digest(provided, expected_key):
+                return True
+            self._send_json({"error": "Unauthorized: invalid or missing X-API-Key"}, 401)
+            return False
 
         def _send_json(self, payload: Any, status_code: int = 200) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1003,6 +1239,10 @@ def create_handler(db_path: Path):
                     )
                     return
 
+                if path == "/api/tolerance-rules":
+                    self._send_json(list_tolerance_rules(db_path=self.server_db_path), 200)
+                    return
+
                 if path == "/api/vendors":
                     self._send_json(get_vendor_summary(db_path=self.server_db_path), 200)
                     return
@@ -1064,6 +1304,8 @@ def create_handler(db_path: Path):
                 self._send_json({"error": f"Internal error: {exc}"}, 500)
 
         def do_POST(self) -> None:
+            if not self._check_api_key():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
 
@@ -1185,6 +1427,17 @@ def create_handler(db_path: Path):
                     )
                     status_out = 200
 
+                elif path == "/api/tolerance-rules":
+                    payload_out = add_tolerance_rule(
+                        rule_name=str(data["rule_name"]),
+                        tolerance_pct=float(data["tolerance_pct"]),
+                        vendor_name=data.get("vendor_name"),
+                        item_code=data.get("item_code"),
+                        priority=int(data.get("priority", 100)),
+                        db_path=self.server_db_path,
+                    )
+                    status_out = 201
+
                 elif path == "/api/approvals":
                     if "approval_id" in data:
                         payload_out = decide_approval(
@@ -1245,7 +1498,10 @@ def create_handler(db_path: Path):
 
                 elif path == "/api/demo":
                     tol = float(data.get("price_tolerance_pct", 1.0))
-                    payload_out = seed_demo_data(db_path=self.server_db_path, price_tolerance_pct=tol)
+                    mode = str(data.get("mode", "standard")).strip().lower()
+                    payload_out = seed_demo_data(
+                        db_path=self.server_db_path, price_tolerance_pct=tol, mode=mode
+                    )
                     status_out = 200
 
                 elif path == "/api/match":
@@ -1299,8 +1555,9 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 8000,
     db_path: Path = DEFAULT_DB_PATH,
+    api_key: Optional[str] = None,
 ) -> ReusableThreadingHTTPServer:
-    handler_cls = create_handler(db_path)
+    handler_cls = create_handler(db_path, api_key=api_key)
     return ReusableThreadingHTTPServer((host, port), handler_cls)
 
 
@@ -1311,12 +1568,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
     parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="SQLite DB path")
+    parser.add_argument("--api-key", default=None, help="Optional X-API-Key for POST endpoints")
     return parser
 
 
 def main() -> None:
     args = build_parser().parse_args()
-    server = create_server(host=args.host, port=args.port, db_path=Path(args.db))
+    server = create_server(
+        host=args.host, port=args.port, db_path=Path(args.db), api_key=args.api_key
+    )
     print(f"procure-match dashboard & API running at http://{args.host}:{args.port}")
     try:
         server.serve_forever()
